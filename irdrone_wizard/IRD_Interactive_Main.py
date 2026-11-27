@@ -53,12 +53,12 @@ QPushButton:hover { background: #EEF3F8; }
 
 def _make_splash() -> QSplashScreen:
     """Small start-up window shown while the heavy modules are imported."""
-    pix = QPixmap(420, 130)
+    pix = QPixmap(450, 150)
     pix.fill(QColor("#2b2b2b"))
     painter = QPainter(pix)
     painter.setPen(QColor("white"))
-    painter.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
-    painter.drawText(pix.rect().adjusted(0, 15, 0, 0), Qt.AlignmentFlag.AlignHCenter, "IRDrone")
+    painter.setFont(QFont("Segoe UI", 23, QFont.Weight.Bold))
+    painter.drawText(pix.rect().adjusted(0, 15, 0, 0), Qt.AlignmentFlag.AlignHCenter, "IRDrone 1.6")
     painter.setFont(QFont("Segoe UI", 10))
     painter.drawText(pix.rect().adjusted(0, 0, 0, -20), Qt.AlignmentFlag.AlignCenter, "Loading, please wait ...")
     painter.end()
