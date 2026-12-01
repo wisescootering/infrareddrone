@@ -664,6 +664,7 @@ class SpectralBalanceDialog(QDialog):
         self.index = 0
         self.layer = "nir"
         self.display = "vir"
+        self._use_exif_compensation = True  # ON by default (Phase 3.3+)
         self.setWindowTitle(step_window_title(6, WINDOW_NAME, self.mission))
         self.setStyleSheet(DIALOG_STYLE)
         fit_to_screen(self, parent)
@@ -1097,6 +1098,11 @@ class SpectralBalanceDialog(QDialog):
         self._use_exif_compensation = bool(on)
         # Invalidate before_image cache when EXIF state changes (bug fix)
         self._before.clear()
+
+        # Mark all images as stale since EXIF affects all radiometric data
+        for number in self.states:
+            if self.states[number] != SB.STATE_NONE:
+                self.states[number] = SB.STATE_STALE
 
         # Optionally show info about EXIF in status bar or message
         if on:
