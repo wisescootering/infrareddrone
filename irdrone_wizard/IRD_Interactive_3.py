@@ -1043,6 +1043,16 @@ class DialogSynchroAruco(QDialog):
                 self._log("Infrared survey window updated from the visible one.")
         except Exception as e:
             self._log(f"Infrared survey window not updated: {e}")
+
+        # Phase 3.3: Create ArUco quadruplets for calibration
+        try:
+            from aruco_calibration import create_aruco_quadruplets
+            aruco_count = create_aruco_quadruplets(Path(self.folderMissionPath))
+            if aruco_count:
+                self._log(f"Phase 3.3: Created {aruco_count} ArUco quadruplets for calibration")
+        except Exception as e:
+            self._log(f"Phase 3.3: ArUco quadruplet creation failed: {e}")
+
         self.timeshift_plot_label.setText("Image pairing completed.")
         self.progress_label.setText("Image pairing completed.")
         self.progress_bar.setValue(100)
