@@ -149,10 +149,12 @@ class WriteJob(QRunnable):
     """Write the balanced bands of the points, one after the other (stoppable
     between two images)."""
 
-    def __init__(self, mission: Path, numbers: List[int], settings: SB.Settings):
+    def __init__(self, mission: Path, numbers: List[int], settings: SB.Settings,
+                 use_exif_compensation: bool = False):
         super().__init__()
         self.mission, self.numbers = mission, list(numbers)
         self.settings = SB.Settings.from_json(settings.to_json())     # a copy: the window goes on editing
+        self.use_exif_compensation = use_exif_compensation  # Phase 3.2
         self.stopped = False
         self.running = True           # False once run() returned (read by the window when it closes)
         self.signals = _WriteSignals()
@@ -163,7 +165,8 @@ class WriteJob(QRunnable):
             if self.stopped:
                 break
             try:
-                SB.write_point(self.mission, number, self.settings)
+                SB.write_point(self.mission, number, self.settings,
+                              use_exif_compensation=self.use_exif_compensation)
                 error = ""
             except Exception as e:
                 error = f"{type(e).__name__}: {e}"
@@ -840,6 +843,14 @@ class SpectralBalanceDialog(QDialog):
                                  "curve still apply after.")
         self.nir_auto.toggled.connect(self._on_nir_auto)
         lay.addWidget(self.nir_auto)
+
+        # Phase 3.2: EXIF Compensation
+        self.exif_compensation = QCheckBox("EXIF Compensation (normalize exposures)")
+        self.exif_compensation.setToolTip("Normalize image exposures using EXIF data (time, ISO, f-stop) "
+                                          "before spectral balance. Eliminates exposure variations between images "
+                                          "and improves radiometric coherence. Recommended when SJCam uses auto AE.")
+        self.exif_compensation.toggled.connect(self._on_exif_compensation)
+        lay.addWidget(self.exif_compensation)
         self.rows = {
             "exposure": ValueRow("Exposure", *SB.EXPOSURE_RANGE, 2, 0.05, suffix=" EV",
                                  tip="Brighter or darker: x 2 per EV."),
@@ -1065,14 +1076,31 @@ class SpectralBalanceDialog(QDialog):
 
     def _on_nir_auto(self, on):
         self.balance().nir_auto = bool(on)
-        if not on:          # the values computed on this image stay: a starting point
-            data = self._cache.get(self.current().number) if self.current() is not None else None
-            if data:
-                b = self.balance().copy()
-                b.nir_auto = True
-                nir = SB.effective(b, data["small"]).layer("nir")
-                self.adjust().exposure, self.adjust().gamma = nir.exposure, nir.gamma
+        if not on:
+            # Reset NIR coefficients to identity when unchecking
+            # (ergonomic: EXIF and Match NIR act independently, not cascading)
+            nir = self.balance().layer("nir")
+            nir.exposure = 0.0
+            nir.gamma = 1.0
+            nir.contrast = 0.0
+            nir.brightness = 0.0
+            nir.curve = SB.IDENTITY_CURVE
         self._show_layer()
+        self._changed()
+
+    def _on_exif_compensation(self, on):
+        """Toggle EXIF compensation (Phase 3.2)"""
+        # Store EXIF compensation flag in a custom attribute
+        if not hasattr(self, '_use_exif_compensation'):
+            self._use_exif_compensation = False
+        self._use_exif_compensation = bool(on)
+        # Optionally show info about EXIF in status bar or message
+        if on:
+            QMessageBox.information(self, "EXIF Compensation Enabled",
+                                   "EXIF exposure normalization is enabled.\n\n"
+                                   "Each image will be normalized by its exposure factors (time, ISO, f-stop) "
+                                   "relative to DJI reference before spectral balance is applied.\n\n"
+                                   "This improves radiometric coherence across the mission.")
         self._changed()
 
     def _on_scope(self, own):
@@ -1306,7 +1334,8 @@ class SpectralBalanceDialog(QDialog):
     def _write(self, numbers):
         self._save()
         self._write_errors = []
-        job = WriteJob(self.mission, numbers, self.settings)
+        use_exif = getattr(self, '_use_exif_compensation', False)
+        job = WriteJob(self.mission, numbers, self.settings, use_exif_compensation=use_exif)
         job.signals.progress.connect(self._on_written)
         job.signals.finished.connect(self._on_write_finished)
         self._write_job = job
