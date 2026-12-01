@@ -201,6 +201,188 @@ def extract_bib_pixel_values(quadruplet: np.ndarray, bib_roi: Tuple[int, int, in
         return None
 
 
+def compute_radiometric_calibration(mission_path: Path, bib_extractions: Dict) -> Optional[Dict]:
+    """
+    Compute radiometric calibration factors from averaged bib measurements.
+
+    Averages black/white square values across all synchro images to establish
+    radiometric reference calibration factors per band.
+
+    Parameters:
+      mission_path: Path to mission
+      bib_extractions: Results from locate_bib_in_quadruplets()
+
+    Returns:
+      Dict with per-band calibration factors (reference black/white values),
+      or None if error
+    """
+    try:
+        results = {}
+        band_data = {f"band_{i}": [] for i in range(4)}
+
+        # Collect all measurements
+        for tif_name, extraction in bib_extractions.items():
+            if extraction.get("error"):
+                logging.debug(f"Skipping {tif_name}: {extraction['error']}")
+                continue
+
+            for band_name in band_data.keys():
+                if band_name in extraction:
+                    band_info = extraction[band_name]
+                    if band_info.get("success"):
+                        band_data[band_name].append({
+                            "black": band_info.get("black_mean", 0),
+                            "white": band_info.get("white_mean", 0),
+                            "black_std": band_info.get("black_std", 0),
+                            "white_std": band_info.get("white_std", 0),
+                        })
+
+        # Compute calibration per band
+        for band_name, measurements in band_data.items():
+            if len(measurements) == 0:
+                logging.warning(f"{band_name}: No valid measurements")
+                results[band_name] = {"error": "No data"}
+                continue
+
+            black_vals = [m["black"] for m in measurements]
+            white_vals = [m["white"] for m in measurements]
+
+            cal = {
+                "num_samples": len(measurements),
+                "black_mean": float(np.mean(black_vals)),
+                "black_std": float(np.std(black_vals)),
+                "white_mean": float(np.mean(white_vals)),
+                "white_std": float(np.std(white_vals)),
+                "white_black_ratio": float(np.mean(white_vals) / (np.mean(black_vals) + 1e-6))
+            }
+
+            results[band_name] = cal
+
+            logging.info(f"{band_name}: {cal['num_samples']} samples, "
+                        f"black={cal['black_mean']:.1f}±{cal['black_std']:.1f}, "
+                        f"white={cal['white_mean']:.1f}±{cal['white_std']:.1f}, "
+                        f"ratio={cal['white_black_ratio']:.2f}")
+
+        return results
+
+    except Exception as e:
+        logging.error(f"Error computing calibration: {e}")
+        return None
+
+
+def save_aruco_calibration_results(mission_path: Path,
+                                   aruco_detections: Dict,
+                                   bib_extractions: Dict,
+                                   calibration: Dict) -> bool:
+    """
+    Save Phase 3.3 ArUco calibration results to mission folder.
+
+    Parameters:
+      mission_path: Path to mission
+      aruco_detections: Results from detect_aruco_id0_in_quadruplets()
+      bib_extractions: Results from locate_bib_in_quadruplets()
+      calibration: Results from compute_radiometric_calibration()
+
+    Returns:
+      True if saved successfully
+    """
+    try:
+        output_dir = mission_path / "Synchro" / "aruco_calibration_results"
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        results_summary = {
+            "mission": str(mission_path),
+            "timestamp": __import__("datetime").datetime.now().isoformat(),
+            "phase": "3.3",
+            "aruco_detections": aruco_detections,
+            "bib_extractions": bib_extractions,
+            "radiometric_calibration": calibration
+        }
+
+        output_file = output_dir / "phase_3_3_results.json"
+        with open(output_file, 'w', encoding='utf-8') as f:
+            json.dump(results_summary, f, indent=2, default=str)
+
+        logging.info(f"Saved calibration results to {output_file}")
+        return True
+
+    except Exception as e:
+        logging.error(f"Error saving results: {e}")
+        return False
+
+
+def run_phase_3_3_pipeline(mission_path: Path) -> Optional[Dict]:
+    """
+    Execute complete Phase 3.3 ArUco calibration pipeline.
+
+    Orchestrates all Étapes 2-5:
+    2. Create TIF quadruplets
+    3. Detect ArUco ID0
+    4. Extract bib square values
+    5. Compute radiometric calibration
+
+    Parameters:
+      mission_path: Path to mission
+
+    Returns:
+      Combined results dict, or None if error
+    """
+    mission_path = Path(mission_path)
+
+    try:
+        logging.info("=" * 60)
+        logging.info("Phase 3.3 ArUco Calibration Pipeline")
+        logging.info(f"Mission: {mission_path}")
+        logging.info("=" * 60)
+
+        # Étape 2: Create quadruplets
+        logging.info("\n--- Étape 2: Creating TIF quadruplets ---")
+        created = create_aruco_quadruplets(mission_path)
+        if created is None or created == 0:
+            logging.error("No quadruplets created - cannot continue")
+            return None
+
+        # Étape 3: Detect ArUco
+        logging.info("\n--- Étape 3: Detecting ArUco ID0 ---")
+        aruco_detections = detect_aruco_id0_in_quadruplets(mission_path)
+        if not aruco_detections:
+            logging.error("No ArUco detections - cannot continue")
+            return None
+
+        # Étape 4: Extract bib
+        logging.info("\n--- Étape 4: Extracting bib square values ---")
+        bib_extractions = locate_bib_in_quadruplets(mission_path, aruco_detections)
+        if not bib_extractions:
+            logging.error("No bib extractions - cannot continue")
+            return None
+
+        # Étape 5: Compute calibration
+        logging.info("\n--- Étape 5: Computing radiometric calibration ---")
+        calibration = compute_radiometric_calibration(mission_path, bib_extractions)
+        if not calibration:
+            logging.error("Calibration computation failed")
+            return None
+
+        # Save results
+        logging.info("\n--- Saving results ---")
+        save_aruco_calibration_results(mission_path, aruco_detections, bib_extractions, calibration)
+
+        logging.info("\n" + "=" * 60)
+        logging.info("Phase 3.3 Pipeline Complete")
+        logging.info("=" * 60)
+
+        return {
+            "created_quadruplets": created,
+            "aruco_detections": aruco_detections,
+            "bib_extractions": bib_extractions,
+            "radiometric_calibration": calibration
+        }
+
+    except Exception as e:
+        logging.error(f"Pipeline error: {e}")
+        return None
+
+
 def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dict[str, Dict]:
     """
     Locate and extract bib calibration pattern from quadruplets.
