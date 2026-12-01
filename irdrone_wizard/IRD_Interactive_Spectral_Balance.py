@@ -1094,6 +1094,8 @@ class SpectralBalanceDialog(QDialog):
         if not hasattr(self, '_use_exif_compensation'):
             self._use_exif_compensation = False
         self._use_exif_compensation = bool(on)
+        # Invalidate before_image cache when EXIF state changes (bug fix)
+        self._before.clear()
         # Optionally show info about EXIF in status bar or message
         if on:
             QMessageBox.information(self, "EXIF Compensation Enabled",
@@ -1248,11 +1250,23 @@ class SpectralBalanceDialog(QDialog):
 
     def _render_all(self, data):
         pt = self.current()
-        luts = lut8_set(SB.effective(self.balance(), data["small"]))
-        self.view.set_images({"before": self._before_image(pt.number, data),
-                              "after": render(data["preview"], luts, self.display),
+
+        # Apply EXIF compensation if enabled (Phase 3.2 bug fix)
+        preview = data["preview"].copy()
+        small = data["small"].copy()
+        use_exif = getattr(self, '_use_exif_compensation', False)
+        if use_exif:
+            try:
+                preview, _ = SB.normalize_by_exif_per_band(self.mission, pt.number, preview)
+                small, _ = SB.normalize_by_exif_per_band(self.mission, pt.number, small)
+            except Exception as e:
+                logging.warning(f"EXIF compensation failed for render_all: {e}")
+
+        luts = lut8_set(SB.effective(self.balance(), small))
+        self.view.set_images({"before": self._before_image(pt.number, {"preview": preview}),
+                              "after": render(preview, luts, self.display),
                               "width": data["width"]})
-        self._show_hist(data, luts)
+        self._show_hist({"preview": preview}, luts)
 
     def _render_after(self):
         pt = self.current()
