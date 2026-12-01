@@ -1271,7 +1271,7 @@ class SpectralBalanceDialog(QDialog):
                 logging.warning(f"EXIF compensation failed for render_all: {e}")
 
         luts = lut8_set(SB.effective(self.balance(), small))
-        self.view.set_images({"before": self._before_image(pt.number, {"preview": preview}),
+        self.view.set_images({"before": self._before_image(pt.number, data),
                               "after": render(preview, luts, self.display),
                               "width": data["width"]})
         self._show_hist({"preview": preview}, luts)
