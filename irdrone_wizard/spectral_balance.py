@@ -364,25 +364,57 @@ def exif_exposure_factor(exif_dict: dict) -> float:
 def get_exif_for_band(mission: Path, number: int, band_index: int) -> Optional[dict]:
     """Get EXIF data for a specific band (Phase 3.2 bug fix).
 
+    Maps shoot_point number to original VIS/NIR filenames via shoot_points.json,
+    then retrieves EXIF from AerialPhotography folders.
+
     Maps:
-      band_index 0,1,2 (R,G,B) → AerialPhotography/VIS/VIS_XXXX.exif
-      band_index 3 (NIR)      → AerialPhotography/NIR/NIR_XXXX.exif
+      band_index 0,1,2 (R,G,B) → AerialPhotography/VIS/VIS_*.exif (from shoot_points.json)
+      band_index 3 (NIR)      → AerialPhotography/NIR/NIR_*.exif (from shoot_points.json)
 
     Returns:
       dict: EXIF data, or None if file not found/readable
     """
     mission = Path(mission)
     try:
+        # Read shoot_points.json to map shoot_point number to original filenames
+        shoot_points_file = mission / "AerialPhotography" / "shoot_points.json"
+        if not shoot_points_file.exists():
+            logging.debug(f"shoot_points.json not found, cannot map shoot point {number}")
+            return None
+
+        with open(shoot_points_file, encoding='utf-8') as f:
+            shoot_data = json.load(f)
+
+        # Find the shoot point with this index (0-based)
+        shoot_points = shoot_data.get("shoot_points", [])
+        if number < 0 or number >= len(shoot_points):
+            logging.debug(f"Shoot point {number} out of range")
+            return None
+
+        shoot_point = shoot_points[number]
+
         if band_index < 3:  # R, G, B from DJI
-            exif_path = mission / "AerialPhotography" / "VIS" / f"VIS_{number:04d}.exif"
-        else:  # NIR from SJCam
-            exif_path = mission / "AerialPhotography" / "NIR" / f"NIR_{number:04d}.exif"
+            vis_info = shoot_point.get("VIS")
+            if not vis_info:
+                return None
+            filename = vis_info.get("FileName", f"VIS_{number:04d}.dng")
+            exif_filename = filename.replace(".dng", ".exif")
+            exif_path = mission / "AerialPhotography" / "VIS" / exif_filename
+        else:  # NIR from SJCam (use rank 1 - closest in time)
+            nir_list = shoot_point.get("NIR", [])
+            if not nir_list:
+                return None
+            # rank 1 is the closest NIR image
+            nir_info = next((n for n in nir_list if n.get("rank") == 1), nir_list[0])
+            filename = nir_info.get("FileName", f"NIR_{number:04d}.dng")
+            exif_filename = filename.replace(".dng", ".exif")
+            exif_path = mission / "AerialPhotography" / "NIR" / exif_filename
 
         if exif_path.exists():
             with open(exif_path, encoding='utf-8') as f:
                 return json.load(f)
     except Exception as e:
-        logging.debug(f"Cannot read EXIF for band {band_index} of image {number}: {e}")
+        logging.debug(f"Cannot read EXIF for band {band_index} of shoot point {number}: {e}")
     return None
 
 
