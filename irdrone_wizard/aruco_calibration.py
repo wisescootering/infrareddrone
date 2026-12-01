@@ -73,6 +73,89 @@ def undistort_image(image: np.ndarray, zhang_calib: Dict) -> np.ndarray:
         return image
 
 
+def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
+    """
+    Detect ArUco ID0 in all TIF bands from quadruplets.
+
+    For each quadruplet TIF (4-band), detect ArUco ID0 and report
+    detection results per band for quality assessment.
+
+    Parameters:
+      mission_path: Path to mission
+
+    Returns:
+      Dict mapping TIF filename → detection results per band
+    """
+    mission_path = Path(mission_path)
+
+    try:
+        from image_io import imread
+
+        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
+        if not aruco_folder.exists():
+            logging.warning(f"ArUco folder not found: {aruco_folder}")
+            return {}
+
+        # ArUco detector
+        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_6X6_250)
+        detector = cv2.aruco.ArucoDetector(aruco_dict)
+
+        results = {}
+        tif_files = sorted(aruco_folder.glob("aruco_*.tif"))
+
+        logging.info(f"Detecting ArUco ID0 in {len(tif_files)} quadruplets")
+
+        for tif_path in tif_files:
+            try:
+                # Load 4-band TIF
+                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+                if quadruplet is None:
+                    logging.warning(f"Cannot read: {tif_path.name}")
+                    continue
+
+                band_results = {}
+
+                # Detect ID0 in each band
+                for band_idx in range(quadruplet.shape[2]):
+                    band = quadruplet[:, :, band_idx]
+
+                    corners, ids, rejected = detector.detectMarkers(band)
+
+                    if ids is not None:
+                        # Find ID0
+                        id0_idx = np.where(ids == 0)[0]
+                        if len(id0_idx) > 0:
+                            id0_corners = corners[id0_idx[0]]
+                            # Compute center
+                            center = id0_corners[0].mean(axis=0)
+                            band_results[f"band_{band_idx}"] = {
+                                "detected": True,
+                                "center": center.tolist(),
+                                "corners": id0_corners[0].tolist()
+                            }
+                        else:
+                            band_results[f"band_{band_idx}"] = {"detected": False}
+                    else:
+                        band_results[f"band_{band_idx}"] = {"detected": False}
+
+                results[tif_path.name] = band_results
+
+                # Log summary
+                detected_bands = sum(1 for r in band_results.values() if r.get("detected"))
+                logging.info(f"{tif_path.name}: ID0 detected in {detected_bands}/4 bands")
+
+            except Exception as e:
+                logging.warning(f"Error processing {tif_path.name}: {e}")
+                continue
+
+        logging.info(f"ArUco detection complete: {len(results)} quadruplets analyzed")
+        return results
+
+    except Exception as e:
+        logging.error(f"Error detecting ArUco: {e}")
+        return {}
+
+
 def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
     """
     Create TIF quadruplets from VIS/NIR pairing for ArUco calibration.
