@@ -264,6 +264,97 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
         return None
 
 
+def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> int:
+    """
+    Save diagnostic images with detected ArUcos drawn.
+
+    For each quadruplet, creates control images showing ArUco ID0 detection
+    per band, similar to Check_ARUCO folder.
+
+    Parameters:
+      mission_path: Path to mission
+      aruco_detections: Results from detect_aruco_id0_in_quadruplets()
+
+    Returns:
+      Number of diagnostic images saved
+    """
+    try:
+        from image_io import imread, imwrite
+
+        check_aruco_folder = mission_path / "Synchro" / "Check_ARUCO"
+        check_aruco_folder.mkdir(parents=True, exist_ok=True)
+
+        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
+        saved_count = 0
+
+        logging.info(f"Creating diagnostic images in {check_aruco_folder}")
+
+        for tif_name, detections in aruco_detections.items():
+            try:
+                # Load quadruplet
+                tif_path = aruco_folder / tif_name
+                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+                if quadruplet is None:
+                    continue
+
+                # Extract base name
+                base_name = tif_name.replace("aruco_", "").replace(".tif", "")
+
+                # Save per-band diagnostic images
+                for band_idx in range(quadruplet.shape[2]):
+                    band = quadruplet[:, :, band_idx]
+
+                    # Normalize to uint8 for display
+                    if band.dtype == np.uint16:
+                        band_disp = (band.astype(np.float32) / 256).astype(np.uint8)
+                    else:
+                        band_disp = band.astype(np.uint8)
+
+                    # Convert to BGR for drawing
+                    band_color = cv2.cvtColor(band_disp, cv2.COLOR_GRAY2BGR)
+
+                    # Draw ArUco if detected
+                    band_name = f"band_{band_idx}"
+                    if band_name in detections and detections[band_name].get("detected"):
+                        center = detections[band_name].get("center")
+                        corners = detections[band_name].get("corners")
+
+                        if center and corners:
+                            # Draw center
+                            cx, cy = int(center[0]), int(center[1])
+                            cv2.circle(band_color, (cx, cy), 5, (0, 255, 0), 2)
+
+                            # Draw corners
+                            corners_arr = np.array(corners, dtype=np.int32)
+                            cv2.polylines(band_color, [corners_arr], True, (0, 255, 0), 2)
+
+                    # Save diagnostic image
+                    if band_idx < 3:
+                        band_name_str = ["R", "G", "B"][band_idx]
+                    else:
+                        band_name_str = "NIR"
+
+                    output_name = f"VIS_{base_name}_{band_name_str}_aruco.jpg"
+                    output_path = check_aruco_folder / output_name
+
+                    if imwrite(str(output_path), band_color):
+                        logging.debug(f"Saved: {output_name}")
+                        saved_count += 1
+                    else:
+                        logging.warning(f"Failed to save: {output_path}")
+
+            except Exception as e:
+                logging.warning(f"Error creating diagnostic for {tif_name}: {e}")
+                continue
+
+        logging.info(f"Diagnostic images saved: {saved_count}")
+        return saved_count
+
+    except Exception as e:
+        logging.error(f"Error creating diagnostic images: {e}")
+        return 0
+
+
 def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
     """
     Detect ArUco ID0 in all TIF bands from quadruplets.
@@ -688,6 +779,10 @@ def run_phase_3_3_pipeline(mission_path: Path) -> Optional[Dict]:
         if not aruco_detections:
             logging.error("No ArUco detections - cannot continue")
             return None
+
+        # Save diagnostic images
+        logging.info("\n--- Saving diagnostic images ---")
+        save_aruco_diagnostic_images(mission_path, aruco_detections)
 
         # Étape 4: Extract bib
         logging.info("\n--- Étape 4: Extracting bib square values ---")
