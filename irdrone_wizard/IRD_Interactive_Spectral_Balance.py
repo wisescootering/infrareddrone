@@ -1096,6 +1096,7 @@ class SpectralBalanceDialog(QDialog):
         self._use_exif_compensation = bool(on)
         # Invalidate before_image cache when EXIF state changes (bug fix)
         self._before.clear()
+
         # Optionally show info about EXIF in status bar or message
         if on:
             QMessageBox.information(self, "EXIF Compensation Enabled",
@@ -1103,6 +1104,13 @@ class SpectralBalanceDialog(QDialog):
                                    "Each image will be normalized by its exposure factors (time, ISO, f-stop) "
                                    "relative to DJI reference before spectral balance is applied.\n\n"
                                    "This improves radiometric coherence across the mission.")
+
+        # Force complete re-render (both before and after) to keep displays consistent
+        pt = self.current()
+        if pt is not None:
+            data = self._cache.get(pt.number)
+            if data:
+                self._render_all(data)
         self._changed()
 
     def _on_scope(self, own):
