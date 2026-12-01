@@ -73,6 +73,280 @@ def undistort_image(image: np.ndarray, zhang_calib: Dict) -> np.ndarray:
         return image
 
 
+def load_raw_dng(path: str) -> Optional[np.ndarray]:
+    """
+    Load DNG file as linear uint16 using rawpy.
+
+    Parameters:
+      path: Path to DNG file
+
+    Returns:
+      Raw data as uint16 (H x W single-band), or None if error
+    """
+    try:
+        import rawpy
+
+        with rawpy.imread(path) as raw:
+            # Get raw Bayer data as uint16
+            return raw.raw_image_visible.copy().astype(np.uint16)
+    except ImportError:
+        logging.error("rawpy not installed - cannot read DNG files")
+        return None
+    except Exception as e:
+        logging.warning(f"Cannot load DNG {path}: {e}")
+        return None
+
+
+def identify_synchro_images(mission_path: Path) -> Dict[str, str]:
+    """
+    Identify VIS/NIR files selected for synchronization.
+
+    Returns dict mapping VIS filename -> nearest NIR filename.
+
+    Parameters:
+      mission_path: Path to mission
+
+    Returns:
+      Dict of {VIS_XXXX.dng: NIR_YYYY.dng} pairs from Synchro folder
+    """
+    synchro_folder = mission_path / "Synchro"
+    pairs = {}
+
+    try:
+        # List VIS files in Synchro/VIS
+        vis_folder = synchro_folder / "VIS"
+        if not vis_folder.exists():
+            logging.warning(f"Synchro/VIS folder not found")
+            return pairs
+
+        # Extract VIS file numbers from processed images
+        vis_files = set()
+        for jpg_path in vis_folder.glob("VIS_*_RawTherapee.jpg"):
+            # VIS_0001_RawTherapee.jpg -> VIS_0001
+            match = jpg_path.stem.replace("_RawTherapee", "")
+            vis_files.add(match)
+
+        # For each VIS, find nearest NIR in Synchro/NIR
+        nir_folder = synchro_folder / "NIR"
+        if nir_folder.exists():
+            nir_jpgs = {jpg_path.stem.replace("_RawTherapee", ""): jpg_path
+                       for jpg_path in nir_folder.glob("NIR_*_RawTherapee.jpg")}
+        else:
+            nir_jpgs = {}
+
+        # Read shoot_points.json to find actual pairings
+        shoot_points_file = mission_path / "AerialPhotography" / "shoot_points.json"
+        if shoot_points_file.exists():
+            with open(shoot_points_file, encoding='utf-8') as f:
+                shoot_data = json.load(f)
+
+            shoot_points = shoot_data.get("shoot_points", [])
+
+            # For each selected VIS, find its paired NIR from shoot_points
+            for sp in shoot_points:
+                vis_info = sp.get("VIS", {})
+                nir_list = sp.get("NIR", [])
+
+                vis_filename = vis_info.get("FileName", "")  # VIS_0001.dng
+                if vis_filename:
+                    vis_base = vis_filename.replace(".dng", "").replace(".DNG", "")
+                    if vis_base in vis_files:
+                        # Find rank 1 NIR (closest in time)
+                        nir_info = next((n for n in nir_list if n.get("rank") == 1), nir_list[0] if nir_list else None)
+                        if nir_info:
+                            nir_filename = nir_info.get("FileName", "")
+                            if nir_filename:
+                                pairs[vis_filename] = nir_filename
+                                logging.debug(f"Paired: {vis_filename} <-> {nir_filename}")
+
+        logging.info(f"Identified {len(pairs)} synchro image pairs")
+        return pairs
+
+    except Exception as e:
+        logging.error(f"Error identifying synchro images: {e}")
+        return pairs
+
+
+def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
+    """
+    Create TIF quadruplets from VIS/NIR pairing for ArUco calibration.
+
+    After Step 3 image pairing, creates 4-band TIF files from shoot_points
+    for ArUco ID0 detection (undistorted, linear data).
+
+    Parameters:
+      mission_path: Path to mission
+
+    Returns:
+      Number of quadruplets created, or None if error
+    """
+    mission_path = Path(mission_path)
+
+    try:
+        from image_io import imwrite
+
+        # Identify synchro images only
+        synchro_pairs = identify_synchro_images(mission_path)
+        if not synchro_pairs:
+            logging.warning("No synchro image pairs identified")
+            return None
+
+        # Load calibrations
+        cal_dji = load_zhang_calibration('DJI')
+        cal_sjcam = load_zhang_calibration('sjcam')
+
+        if not cal_dji or not cal_sjcam:
+            logging.warning("Cannot load Zhang calibrations - skipping TIF creation")
+            return 0
+
+        # Create output folder
+        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
+        aruco_folder.mkdir(parents=True, exist_ok=True)
+
+        logging.info(f"Creating ArUco quadruplets in {aruco_folder}")
+        logging.info(f"Total synchro pairs: {len(synchro_pairs)}")
+
+        created_count = 0
+        aerial_photo = mission_path / "AerialPhotography"
+
+        for vis_filename, nir_filename in synchro_pairs.items():
+            try:
+                # Load VIS DNG as linear uint16
+                vis_path = aerial_photo / "VIS" / vis_filename
+                vis_raw = load_raw_dng(str(vis_path))
+                if vis_raw is None:
+                    logging.warning(f"Cannot read VIS: {vis_path.name}")
+                    continue
+
+                # Load NIR DNG as linear uint16
+                nir_path = aerial_photo / "NIR" / nir_filename
+                nir_raw = load_raw_dng(str(nir_path))
+                if nir_raw is None:
+                    logging.warning(f"Cannot read NIR: {nir_path.name}")
+                    continue
+
+                # Undistort both
+                vis_undist = undistort_image(vis_raw, cal_dji)
+                nir_undist = undistort_image(nir_raw, cal_sjcam)
+
+                # Ensure same size
+                h, w = vis_undist.shape[:2]
+                nir_undist = nir_undist[:h, :w]
+
+                # Create 4-band TIF (R, G, B from VIS red, NIR, NIR, NIR)
+                # For single-band sensors, duplicate the band
+                quadruplet = np.stack([
+                    vis_undist,  # Red
+                    vis_undist,  # Green (duplicate)
+                    vis_undist,  # Blue (duplicate)
+                    nir_undist   # NIR
+                ], axis=-1).astype(np.uint16)
+
+                # Save TIF
+                output_name = f"aruco_{vis_filename.split('_')[1].split('.')[0]}.tif"
+                output_path = aruco_folder / output_name
+
+                if imwrite(str(output_path), quadruplet):
+                    logging.info(f"Created: {output_name}")
+                    created_count += 1
+                else:
+                    logging.warning(f"Failed to write: {output_path}")
+
+            except Exception as e:
+                logging.warning(f"Pair {vis_filename}/{nir_filename}: {e}")
+                continue
+
+        logging.info(f"ArUco quadruplets creation complete: {created_count} pairs")
+        return created_count
+
+    except Exception as e:
+        logging.error(f"Error creating ArUco quadruplets: {e}")
+        return None
+
+
+def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
+    """
+    Detect ArUco ID0 in all TIF bands from quadruplets.
+
+    For each quadruplet TIF (4-band), detect ArUco ID0 and report
+    detection results per band for quality assessment.
+
+    Parameters:
+      mission_path: Path to mission
+
+    Returns:
+      Dict mapping TIF filename → detection results per band
+    """
+    mission_path = Path(mission_path)
+
+    try:
+        from image_io import imread
+
+        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
+        if not aruco_folder.exists():
+            logging.warning(f"ArUco folder not found: {aruco_folder}")
+            return {}
+
+        # ArUco detector
+        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_6X6_250)
+        detector = cv2.aruco.ArucoDetector(aruco_dict)
+
+        results = {}
+        tif_files = sorted(aruco_folder.glob("aruco_*.tif"))
+
+        logging.info(f"Detecting ArUco ID0 in {len(tif_files)} quadruplets")
+
+        for tif_path in tif_files:
+            try:
+                # Load 4-band TIF
+                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+                if quadruplet is None:
+                    logging.warning(f"Cannot read: {tif_path.name}")
+                    continue
+
+                band_results = {}
+
+                # Detect ID0 in each band
+                for band_idx in range(quadruplet.shape[2]):
+                    band = quadruplet[:, :, band_idx]
+
+                    corners, ids, rejected = detector.detectMarkers(band)
+
+                    if ids is not None:
+                        # Find ID0
+                        id0_idx = np.where(ids == 0)[0]
+                        if len(id0_idx) > 0:
+                            id0_corners = corners[id0_idx[0]]
+                            # Compute center
+                            center = id0_corners[0].mean(axis=0)
+                            band_results[f"band_{band_idx}"] = {
+                                "detected": True,
+                                "center": center.tolist(),
+                                "corners": id0_corners[0].tolist()
+                            }
+                        else:
+                            band_results[f"band_{band_idx}"] = {"detected": False}
+                    else:
+                        band_results[f"band_{band_idx}"] = {"detected": False}
+
+                results[tif_path.name] = band_results
+
+                # Log summary
+                detected_bands = sum(1 for r in band_results.values() if r.get("detected"))
+                logging.info(f"{tif_path.name}: ID0 detected in {detected_bands}/4 bands")
+
+            except Exception as e:
+                logging.warning(f"Error processing {tif_path.name}: {e}")
+                continue
+
+        logging.info(f"ArUco detection complete: {len(results)} quadruplets analyzed")
+        return results
+
+    except Exception as e:
+        logging.error(f"Error detecting ArUco: {e}")
+        return {}
+
+
 def find_bib_square_centers(band: np.ndarray, bib_roi: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
     """
     Locate centers of 4x4 black/white squares in bib calibration pattern.
@@ -93,16 +367,11 @@ def find_bib_square_centers(band: np.ndarray, bib_roi: Tuple[int, int, int, int]
         # Extract ROI
         roi = band[y:y+h, x:x+w]
 
-        # Adaptive thresholding for checkerboard detection
-        gray = cv2.cvtColor(roi, cv2.COLOR_GRAY2BGR) if len(roi.shape) == 2 else roi
-        if len(roi.shape) == 2:
-            gray = roi.astype(np.uint8)
-        else:
-            gray = cv2.cvtColor(roi.astype(np.uint8), cv2.COLOR_BGR2GRAY)
-
         # Normalize to 0-255 for processing
-        if gray.dtype == np.uint16:
-            gray = (gray / 256).astype(np.uint8)
+        if roi.dtype == np.uint16:
+            gray = (roi.astype(np.float32) / 256).astype(np.uint8)
+        else:
+            gray = roi.astype(np.uint8)
 
         adaptive_thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                                  cv2.THRESH_BINARY, 51, 2)
@@ -199,6 +468,77 @@ def extract_bib_pixel_values(quadruplet: np.ndarray, bib_roi: Tuple[int, int, in
     except Exception as e:
         logging.error(f"Error extracting bib values: {e}")
         return None
+
+
+def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dict[str, Dict]:
+    """
+    Locate and extract bib calibration pattern from quadruplets.
+
+    For each detected ArUco ID0, estimate bib ROI and extract pixel values
+    from black/white squares.
+
+    Parameters:
+      mission_path: Path to mission
+      aruco_detections: Results from detect_aruco_id0_in_quadruplets()
+
+    Returns:
+      Dict mapping TIF filename → extraction results per band
+    """
+    mission_path = Path(mission_path)
+
+    try:
+        from image_io import imread
+
+        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
+        results = {}
+
+        logging.info(f"Extracting bib values from {len(aruco_detections)} quadruplets")
+
+        for tif_name, detections in aruco_detections.items():
+            try:
+                # Find a band with successful ArUco detection to estimate bib ROI
+                aruco_center = None
+                for band_name, band_result in detections.items():
+                    if band_result.get("detected"):
+                        center = band_result.get("center")
+                        if center:
+                            aruco_center = tuple(center)
+                            break
+
+                if not aruco_center:
+                    logging.warning(f"{tif_name}: No ArUco detected, skipping bib extraction")
+                    results[tif_name] = {"error": "No ArUco reference"}
+                    continue
+
+                # Estimate bib ROI relative to ArUco center
+                # Bib is typically 50-100 pixels below ArUco
+                bib_x = max(0, int(aruco_center[0] - 100))
+                bib_y = max(0, int(aruco_center[1] + 50))
+                bib_roi = (bib_x, bib_y, 200, 200)
+
+                # Load quadruplet
+                tif_path = aruco_folder / tif_name
+                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+                if quadruplet is None:
+                    logging.warning(f"Cannot read: {tif_name}")
+                    results[tif_name] = {"error": "Cannot read TIF"}
+                    continue
+
+                # Extract bib values
+                bib_results = extract_bib_pixel_values(quadruplet, bib_roi, aruco_center)
+                results[tif_name] = bib_results or {"error": "Extraction failed"}
+
+            except Exception as e:
+                logging.warning(f"{tif_name}: {e}")
+                results[tif_name] = {"error": str(e)}
+                continue
+
+        logging.info(f"Bib extraction complete: {len(results)} quadruplets processed")
+        return results
+
+    except Exception as e:
+        logging.error(f"Error locating bib: {e}")
+        return {}
 
 
 def compute_radiometric_calibration(mission_path: Path, bib_extractions: Dict) -> Optional[Dict]:
@@ -381,271 +721,3 @@ def run_phase_3_3_pipeline(mission_path: Path) -> Optional[Dict]:
     except Exception as e:
         logging.error(f"Pipeline error: {e}")
         return None
-
-
-def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dict[str, Dict]:
-    """
-    Locate and extract bib calibration pattern from quadruplets.
-
-    For each detected ArUco ID0, estimate bib ROI and extract pixel values
-    from black/white squares.
-
-    Parameters:
-      mission_path: Path to mission
-      aruco_detections: Results from detect_aruco_id0_in_quadruplets()
-
-    Returns:
-      Dict mapping TIF filename → extraction results per band
-    """
-    mission_path = Path(mission_path)
-
-    try:
-        from image_io import imread
-
-        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
-        results = {}
-
-        logging.info(f"Extracting bib values from {len(aruco_detections)} quadruplets")
-
-        for tif_name, detections in aruco_detections.items():
-            try:
-                # Find a band with successful ArUco detection to estimate bib ROI
-                aruco_center = None
-                for band_name, band_result in detections.items():
-                    if band_result.get("detected"):
-                        center = band_result.get("center")
-                        if center:
-                            aruco_center = tuple(center)
-                            break
-
-                if not aruco_center:
-                    logging.warning(f"{tif_name}: No ArUco detected, skipping bib extraction")
-                    results[tif_name] = {"error": "No ArUco reference"}
-                    continue
-
-                # Estimate bib ROI relative to ArUco center
-                # Bib is typically 50-100 pixels below ArUco
-                bib_x = max(0, int(aruco_center[0] - 100))
-                bib_y = max(0, int(aruco_center[1] + 50))
-                bib_roi = (bib_x, bib_y, 200, 200)
-
-                # Load quadruplet
-                tif_path = aruco_folder / tif_name
-                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
-                if quadruplet is None:
-                    logging.warning(f"Cannot read: {tif_name}")
-                    results[tif_name] = {"error": "Cannot read TIF"}
-                    continue
-
-                # Extract bib values
-                bib_results = extract_bib_pixel_values(quadruplet, bib_roi, aruco_center)
-                results[tif_name] = bib_results or {"error": "Extraction failed"}
-
-            except Exception as e:
-                logging.warning(f"{tif_name}: {e}")
-                results[tif_name] = {"error": str(e)}
-                continue
-
-        logging.info(f"Bib extraction complete: {len(results)} quadruplets processed")
-        return results
-
-    except Exception as e:
-        logging.error(f"Error locating bib: {e}")
-        return {}
-
-
-def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
-    """
-    Detect ArUco ID0 in all TIF bands from quadruplets.
-
-    For each quadruplet TIF (4-band), detect ArUco ID0 and report
-    detection results per band for quality assessment.
-
-    Parameters:
-      mission_path: Path to mission
-
-    Returns:
-      Dict mapping TIF filename → detection results per band
-    """
-    mission_path = Path(mission_path)
-
-    try:
-        from image_io import imread
-
-        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
-        if not aruco_folder.exists():
-            logging.warning(f"ArUco folder not found: {aruco_folder}")
-            return {}
-
-        # ArUco detector
-        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_6X6_250)
-        detector = cv2.aruco.ArucoDetector(aruco_dict)
-
-        results = {}
-        tif_files = sorted(aruco_folder.glob("aruco_*.tif"))
-
-        logging.info(f"Detecting ArUco ID0 in {len(tif_files)} quadruplets")
-
-        for tif_path in tif_files:
-            try:
-                # Load 4-band TIF
-                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
-                if quadruplet is None:
-                    logging.warning(f"Cannot read: {tif_path.name}")
-                    continue
-
-                band_results = {}
-
-                # Detect ID0 in each band
-                for band_idx in range(quadruplet.shape[2]):
-                    band = quadruplet[:, :, band_idx]
-
-                    corners, ids, rejected = detector.detectMarkers(band)
-
-                    if ids is not None:
-                        # Find ID0
-                        id0_idx = np.where(ids == 0)[0]
-                        if len(id0_idx) > 0:
-                            id0_corners = corners[id0_idx[0]]
-                            # Compute center
-                            center = id0_corners[0].mean(axis=0)
-                            band_results[f"band_{band_idx}"] = {
-                                "detected": True,
-                                "center": center.tolist(),
-                                "corners": id0_corners[0].tolist()
-                            }
-                        else:
-                            band_results[f"band_{band_idx}"] = {"detected": False}
-                    else:
-                        band_results[f"band_{band_idx}"] = {"detected": False}
-
-                results[tif_path.name] = band_results
-
-                # Log summary
-                detected_bands = sum(1 for r in band_results.values() if r.get("detected"))
-                logging.info(f"{tif_path.name}: ID0 detected in {detected_bands}/4 bands")
-
-            except Exception as e:
-                logging.warning(f"Error processing {tif_path.name}: {e}")
-                continue
-
-        logging.info(f"ArUco detection complete: {len(results)} quadruplets analyzed")
-        return results
-
-    except Exception as e:
-        logging.error(f"Error detecting ArUco: {e}")
-        return {}
-
-
-def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
-    """
-    Create TIF quadruplets from VIS/NIR pairing for ArUco calibration.
-
-    After Step 3 image pairing, creates 4-band TIF files from shoot_points
-    for ArUco ID0 detection (undistorted, linear data).
-
-    Parameters:
-      mission_path: Path to mission
-
-    Returns:
-      Number of quadruplets created, or None if error
-    """
-    mission_path = Path(mission_path)
-
-    try:
-        from image_io import imread, imwrite
-
-        # Read shoot_points.json
-        shoot_points_file = mission_path / "AerialPhotography" / "shoot_points.json"
-        if not shoot_points_file.exists():
-            logging.warning(f"shoot_points.json not found at {shoot_points_file}")
-            return None
-
-        with open(shoot_points_file, encoding='utf-8') as f:
-            shoot_data = json.load(f)
-
-        shoot_points = shoot_data.get("shoot_points", [])
-        if not shoot_points:
-            logging.warning("No shoot points found in shoot_points.json")
-            return None
-
-        # Load calibrations
-        cal_dji = load_zhang_calibration('DJI')
-        cal_sjcam = load_zhang_calibration('sjcam')
-
-        if not cal_dji or not cal_sjcam:
-            logging.warning("Cannot load Zhang calibrations - skipping TIF creation")
-            return 0
-
-        # Create output folder
-        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
-        aruco_folder.mkdir(parents=True, exist_ok=True)
-
-        logging.info(f"Creating ArUco quadruplets in {aruco_folder}")
-        logging.info(f"Total shoot points: {len(shoot_points)}")
-
-        created_count = 0
-        aerial_photo = mission_path / "AerialPhotography"
-
-        for idx, shoot_point in enumerate(shoot_points):
-            vis_info = shoot_point.get("VIS")
-            nir_list = shoot_point.get("NIR", [])
-
-            if not vis_info or not nir_list:
-                logging.warning(f"Shoot point {idx}: missing VIS or NIR data")
-                continue
-
-            try:
-                # Load VIS (Red channel only from DNG)
-                vis_path = aerial_photo / "VIS" / vis_info["FileName"]
-                vis_raw = imread(str(vis_path), cv2.IMREAD_UNCHANGED)
-                if vis_raw is None:
-                    logging.warning(f"Cannot read VIS: {vis_path}")
-                    continue
-
-                # Load NIR nearest (rank 1)
-                nir_info = next((n for n in nir_list if n.get("rank") == 1), nir_list[0])
-                nir_path = aerial_photo / "NIR" / nir_info["FileName"]
-                nir_raw = imread(str(nir_path), cv2.IMREAD_UNCHANGED)
-                if nir_raw is None:
-                    logging.warning(f"Cannot read NIR: {nir_path}")
-                    continue
-
-                # Undistort both
-                vis_undist = undistort_image(vis_raw, cal_dji)
-                nir_undist = undistort_image(nir_raw, cal_sjcam)
-
-                # Ensure same size
-                h, w = vis_undist.shape[:2]
-                nir_undist = nir_undist[:h, :w]
-
-                # Create 4-band TIF (R, G, B from VIS red, NIR, NIR, NIR)
-                # For single-band sensors, duplicate the band
-                quadruplet = np.stack([
-                    vis_undist,  # Red
-                    vis_undist,  # Green (duplicate)
-                    vis_undist,  # Blue (duplicate)
-                    nir_undist   # NIR
-                ], axis=-1).astype(np.uint16)
-
-                # Save TIF
-                output_name = f"aruco_{vis_info['FileName'].split('_')[1].split('.')[0]}.tif"
-                output_path = aruco_folder / output_name
-
-                if imwrite(str(output_path), quadruplet):
-                    logging.info(f"Created: {output_name}")
-                    created_count += 1
-                else:
-                    logging.warning(f"Failed to write: {output_path}")
-
-            except Exception as e:
-                logging.warning(f"Shoot point {idx}: {e}")
-                continue
-
-        logging.info(f"ArUco quadruplets creation complete: {created_count} pairs")
-        return created_count
-
-    except Exception as e:
-        logging.error(f"Error creating ArUco quadruplets: {e}")
-        return None
-
