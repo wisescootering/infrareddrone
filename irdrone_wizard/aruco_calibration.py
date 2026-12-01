@@ -73,6 +73,205 @@ def undistort_image(image: np.ndarray, zhang_calib: Dict) -> np.ndarray:
         return image
 
 
+def find_bib_square_centers(band: np.ndarray, bib_roi: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
+    """
+    Locate centers of 4x4 black/white squares in bib calibration pattern.
+
+    Uses adaptive thresholding and contour detection to find the 16 squares
+    of a 4x4_50 checkerboard pattern within the ROI.
+
+    Parameters:
+      band: Single-band image (H x W)
+      bib_roi: (x, y, w, h) region of interest
+
+    Returns:
+      Nx2 array of square centers (x, y), or None if detection fails
+    """
+    try:
+        x, y, w, h = bib_roi
+
+        # Extract ROI
+        roi = band[y:y+h, x:x+w]
+
+        # Adaptive thresholding for checkerboard detection
+        gray = cv2.cvtColor(roi, cv2.COLOR_GRAY2BGR) if len(roi.shape) == 2 else roi
+        if len(roi.shape) == 2:
+            gray = roi.astype(np.uint8)
+        else:
+            gray = cv2.cvtColor(roi.astype(np.uint8), cv2.COLOR_BGR2GRAY)
+
+        # Normalize to 0-255 for processing
+        if gray.dtype == np.uint16:
+            gray = (gray / 256).astype(np.uint8)
+
+        adaptive_thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                                 cv2.THRESH_BINARY, 51, 2)
+
+        # Find contours
+        contours, _ = cv2.findContours(adaptive_thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+
+        if len(contours) < 16:
+            logging.warning(f"Found {len(contours)} contours, expected ~16 for 4x4 bib")
+            return None
+
+        # Get centers of largest contours (the actual squares)
+        centers = []
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area > 50:  # Minimum size for valid square
+                M = cv2.moments(contour)
+                if M["m00"] != 0:
+                    cx = int(M["m10"] / M["m00"]) + x
+                    cy = int(M["m01"] / M["m00"]) + y
+                    centers.append([cx, cy])
+
+        # Sort centers in grid order (top-left to bottom-right)
+        if len(centers) >= 16:
+            centers = sorted(centers, key=lambda p: (p[1], p[0]))[:16]
+            return np.array(centers, dtype=np.float32)
+
+        return None
+
+    except Exception as e:
+        logging.warning(f"Error finding bib squares: {e}")
+        return None
+
+
+def extract_bib_pixel_values(quadruplet: np.ndarray, bib_roi: Tuple[int, int, int, int],
+                            aruco_center: Tuple[float, float]) -> Optional[Dict]:
+    """
+    Extract pixel values from bib calibration pattern.
+
+    For each of 4 bands, locate 4x4 bib pattern and extract mean pixel values
+    from black and white squares.
+
+    Parameters:
+      quadruplet: 4-band image (H x W x 4)
+      bib_roi: (x, y, w, h) region of interest
+      aruco_center: (cx, cy) center of ArUco ID0 for reference
+
+    Returns:
+      Dict with per-band extraction results, or None if error
+    """
+    try:
+        results = {}
+
+        for band_idx in range(4):
+            band = quadruplet[:, :, band_idx]
+
+            # Find bib square centers in this band
+            centers = find_bib_square_centers(band, bib_roi)
+            if centers is None:
+                logging.warning(f"Band {band_idx}: Could not locate bib squares")
+                results[f"band_{band_idx}"] = {"success": False}
+                continue
+
+            # Extract pixel values at each square center
+            square_values = []
+            for cx, cy in centers:
+                # Sample 3x3 neighborhood around center
+                x, y = int(cx), int(cy)
+                sample = band[max(0, y-1):min(band.shape[0], y+2),
+                             max(0, x-1):min(band.shape[1], x+2)]
+                if sample.size > 0:
+                    mean_val = sample.mean()
+                    square_values.append(float(mean_val))
+
+            # Compute black/white statistics
+            square_values.sort()
+            black_squares = square_values[:8]  # Darker 8
+            white_squares = square_values[8:]  # Lighter 8
+
+            results[f"band_{band_idx}"] = {
+                "success": True,
+                "centers": centers.tolist(),
+                "black_mean": float(np.mean(black_squares)),
+                "white_mean": float(np.mean(white_squares)),
+                "black_std": float(np.std(black_squares)),
+                "white_std": float(np.std(white_squares)),
+            }
+
+            logging.info(f"Band {band_idx}: black={np.mean(black_squares):.1f}, "
+                        f"white={np.mean(white_squares):.1f}")
+
+        return results
+
+    except Exception as e:
+        logging.error(f"Error extracting bib values: {e}")
+        return None
+
+
+def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dict[str, Dict]:
+    """
+    Locate and extract bib calibration pattern from quadruplets.
+
+    For each detected ArUco ID0, estimate bib ROI and extract pixel values
+    from black/white squares.
+
+    Parameters:
+      mission_path: Path to mission
+      aruco_detections: Results from detect_aruco_id0_in_quadruplets()
+
+    Returns:
+      Dict mapping TIF filename → extraction results per band
+    """
+    mission_path = Path(mission_path)
+
+    try:
+        from image_io import imread
+
+        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
+        results = {}
+
+        logging.info(f"Extracting bib values from {len(aruco_detections)} quadruplets")
+
+        for tif_name, detections in aruco_detections.items():
+            try:
+                # Find a band with successful ArUco detection to estimate bib ROI
+                aruco_center = None
+                for band_name, band_result in detections.items():
+                    if band_result.get("detected"):
+                        center = band_result.get("center")
+                        if center:
+                            aruco_center = tuple(center)
+                            break
+
+                if not aruco_center:
+                    logging.warning(f"{tif_name}: No ArUco detected, skipping bib extraction")
+                    results[tif_name] = {"error": "No ArUco reference"}
+                    continue
+
+                # Estimate bib ROI relative to ArUco center
+                # Bib is typically 50-100 pixels below ArUco
+                bib_x = max(0, int(aruco_center[0] - 100))
+                bib_y = max(0, int(aruco_center[1] + 50))
+                bib_roi = (bib_x, bib_y, 200, 200)
+
+                # Load quadruplet
+                tif_path = aruco_folder / tif_name
+                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+                if quadruplet is None:
+                    logging.warning(f"Cannot read: {tif_name}")
+                    results[tif_name] = {"error": "Cannot read TIF"}
+                    continue
+
+                # Extract bib values
+                bib_results = extract_bib_pixel_values(quadruplet, bib_roi, aruco_center)
+                results[tif_name] = bib_results or {"error": "Extraction failed"}
+
+            except Exception as e:
+                logging.warning(f"{tif_name}: {e}")
+                results[tif_name] = {"error": str(e)}
+                continue
+
+        logging.info(f"Bib extraction complete: {len(results)} quadruplets processed")
+        return results
+
+    except Exception as e:
+        logging.error(f"Error locating bib: {e}")
+        return {}
+
+
 def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
     """
     Detect ArUco ID0 in all TIF bands from quadruplets.
