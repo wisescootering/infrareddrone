@@ -101,40 +101,115 @@ def identify_synchro_images(mission_path: Path) -> Dict[str, str]:
     """
     Identify VIS/NIR files selected for synchronization.
 
+    Reads flight_timeline.json "confirmed" section to find selected ranges.
     Returns dict mapping VIS filename -> nearest NIR filename.
 
     Parameters:
       mission_path: Path to mission
 
     Returns:
-      Dict of {VIS_XXXX.dng: NIR_YYYY.dng} pairs from Synchro folder
+      Dict of {VIS_XXXX.dng: NIR_YYYY.dng} pairs
     """
-    synchro_folder = mission_path / "Synchro"
     pairs = {}
 
     try:
-        # List VIS files in Synchro/VIS
+        # Read flight_timeline.json for confirmed selections
+        flight_timeline_file = mission_path / "FlightAnalytics" / "flight_timeline.json"
+        if not flight_timeline_file.exists():
+            logging.warning(f"flight_timeline.json not found, trying fallback method")
+            return _fallback_identify_synchro_images(mission_path)
+
+        with open(flight_timeline_file, encoding='utf-8') as f:
+            timeline = json.load(f)
+
+        confirmed = timeline.get("confirmed", {})
+        vis_range = confirmed.get("VIS sync", [])
+        nir_range = confirmed.get("NIR sync", [])
+
+        if not vis_range or not nir_range:
+            logging.warning("No VIS/NIR sync ranges in flight_timeline.json")
+            return pairs
+
+        # Extract start and end numbers
+        # Example: ["VIS_0005.dng", "VIS_0015.dng"] -> range 5-15
+        def extract_range(filenames):
+            if len(filenames) < 2:
+                return None, None
+            start_match = filenames[0].replace("VIS_", "").replace("NIR_", "").replace(".dng", "").replace(".DNG", "")
+            end_match = filenames[1].replace("VIS_", "").replace("NIR_", "").replace(".dng", "").replace(".DNG", "")
+            try:
+                return int(start_match), int(end_match)
+            except:
+                return None, None
+
+        vis_start, vis_end = extract_range(vis_range)
+        nir_start, nir_end = extract_range(nir_range)
+
+        if vis_start is None or nir_start is None:
+            logging.warning("Cannot parse VIS/NIR ranges from flight_timeline.json")
+            return pairs
+
+        # Read shoot_points.json to map VIS indices to NIR
+        shoot_points_file = mission_path / "AerialPhotography" / "shoot_points.json"
+        if not shoot_points_file.exists():
+            logging.warning("shoot_points.json not found")
+            return pairs
+
+        with open(shoot_points_file, encoding='utf-8') as f:
+            shoot_data = json.load(f)
+
+        shoot_points = shoot_data.get("shoot_points", [])
+
+        # Build pairs for VIS range
+        for sp in shoot_points:
+            vis_info = sp.get("VIS", {})
+            nir_list = sp.get("NIR", [])
+
+            vis_filename = vis_info.get("FileName", "")  # VIS_0005.dng
+            if not vis_filename:
+                continue
+
+            # Extract number
+            try:
+                vis_num = int(vis_filename.replace("VIS_", "").replace(".dng", "").replace(".DNG", ""))
+            except:
+                continue
+
+            # Check if in range
+            if vis_start <= vis_num <= vis_end:
+                # Find rank 1 NIR (closest in time)
+                nir_info = next((n for n in nir_list if n.get("rank") == 1), nir_list[0] if nir_list else None)
+                if nir_info:
+                    nir_filename = nir_info.get("FileName", "")
+                    if nir_filename:
+                        pairs[vis_filename] = nir_filename
+                        logging.debug(f"Paired: {vis_filename} <-> {nir_filename}")
+
+        logging.info(f"Identified {len(pairs)} synchro image pairs from flight_timeline.json")
+        return pairs
+
+    except Exception as e:
+        logging.error(f"Error identifying synchro images: {e}")
+        return pairs
+
+
+def _fallback_identify_synchro_images(mission_path: Path) -> Dict[str, str]:
+    """Fallback method using Synchro folder if flight_timeline.json not available."""
+    pairs = {}
+    try:
+        synchro_folder = mission_path / "Synchro"
         vis_folder = synchro_folder / "VIS"
+
         if not vis_folder.exists():
-            logging.warning(f"Synchro/VIS folder not found")
             return pairs
 
         # Extract VIS file numbers from processed images
         vis_files = set()
         for jpg_path in vis_folder.glob("VIS_*_RawTherapee.jpg"):
-            # VIS_0001_RawTherapee.jpg -> VIS_0001
             match = jpg_path.stem.replace("_RawTherapee", "")
             vis_files.add(match)
 
-        # For each VIS, find nearest NIR in Synchro/NIR
-        nir_folder = synchro_folder / "NIR"
-        if nir_folder.exists():
-            nir_jpgs = {jpg_path.stem.replace("_RawTherapee", ""): jpg_path
-                       for jpg_path in nir_folder.glob("NIR_*_RawTherapee.jpg")}
-        else:
-            nir_jpgs = {}
-
-        # Read shoot_points.json to find actual pairings
+        # Read shoot_points.json
         shoot_points_file = mission_path / "AerialPhotography" / "shoot_points.json"
         if shoot_points_file.exists():
             with open(shoot_points_file, encoding='utf-8') as f:
@@ -142,28 +217,26 @@ def identify_synchro_images(mission_path: Path) -> Dict[str, str]:
 
             shoot_points = shoot_data.get("shoot_points", [])
 
-            # For each selected VIS, find its paired NIR from shoot_points
+            # For each selected VIS, find its paired NIR
             for sp in shoot_points:
                 vis_info = sp.get("VIS", {})
                 nir_list = sp.get("NIR", [])
 
-                vis_filename = vis_info.get("FileName", "")  # VIS_0001.dng
+                vis_filename = vis_info.get("FileName", "")
                 if vis_filename:
                     vis_base = vis_filename.replace(".dng", "").replace(".DNG", "")
                     if vis_base in vis_files:
-                        # Find rank 1 NIR (closest in time)
                         nir_info = next((n for n in nir_list if n.get("rank") == 1), nir_list[0] if nir_list else None)
                         if nir_info:
                             nir_filename = nir_info.get("FileName", "")
                             if nir_filename:
                                 pairs[vis_filename] = nir_filename
-                                logging.debug(f"Paired: {vis_filename} <-> {nir_filename}")
 
-        logging.info(f"Identified {len(pairs)} synchro image pairs")
+        logging.info(f"Identified {len(pairs)} synchro pairs (fallback method)")
         return pairs
 
     except Exception as e:
-        logging.error(f"Error identifying synchro images: {e}")
+        logging.error(f"Fallback identification failed: {e}")
         return pairs
 
 
@@ -401,7 +474,15 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
                 for band_idx in range(quadruplet.shape[2]):
                     band = quadruplet[:, :, band_idx]
 
-                    corners, ids, rejected = detector.detectMarkers(band)
+                    # Normalize to uint8 for ArUco detection
+                    if band.dtype == np.uint16:
+                        band_uint8 = (band.astype(np.float32) / 256).astype(np.uint8)
+                    elif band.dtype == np.float32 or band.dtype == np.float64:
+                        band_uint8 = (np.clip(band, 0, 1) * 255).astype(np.uint8)
+                    else:
+                        band_uint8 = band.astype(np.uint8)
+
+                    corners, ids, rejected = detector.detectMarkers(band_uint8)
 
                     if ids is not None:
                         # Find ID0
