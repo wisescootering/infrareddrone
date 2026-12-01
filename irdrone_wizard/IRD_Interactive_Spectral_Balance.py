@@ -1164,7 +1164,9 @@ class SpectralBalanceDialog(QDialog):
         todo = sum(1 for s in self.states.values() if s != SB.STATE_DONE)
         self.btn_write_all.setText(f"Write all the balanced images ({todo})" if todo else
                                    "Every image is balanced ★")
-        self.btn_write_all.setEnabled(bool(todo) and self._write_job is None and not self.settings.is_identity())
+        # Enable if images to write AND (settings changed OR EXIF is on)
+        has_changes = not self.settings.is_identity() or getattr(self, '_use_exif_compensation', False)
+        self.btn_write_all.setEnabled(bool(todo) and self._write_job is None and has_changes)
 
     # ---- selection
     def select(self, index: int):
