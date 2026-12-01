@@ -1259,9 +1259,21 @@ class SpectralBalanceDialog(QDialog):
         data = self._cache.get(pt.number) if pt is not None else None
         if not data or not self.view.has_images():
             return
-        luts = lut8_set(SB.effective(self.balance(), data["small"]))
-        self.view.set_after(render(data["preview"], luts, self.display))
-        self._show_hist(data, luts)
+
+        # Apply EXIF compensation to preview if enabled (Phase 3.2 bug fix)
+        preview = data["preview"].copy()
+        small = data["small"].copy()
+        use_exif = getattr(self, '_use_exif_compensation', False)
+        if use_exif:
+            try:
+                preview, _ = SB.normalize_by_exif_per_band(self.mission, pt.number, preview)
+                small, _ = SB.normalize_by_exif_per_band(self.mission, pt.number, small)
+            except Exception as e:
+                logging.warning(f"EXIF compensation failed for preview: {e}")
+
+        luts = lut8_set(SB.effective(self.balance(), small))
+        self.view.set_after(render(preview, luts, self.display))
+        self._show_hist({"preview": preview}, luts)
 
     def _show_hist(self, data, luts):
         before = np.bincount((data["preview"][::2, ::2, 3] >> 8).ravel(), minlength=256)
