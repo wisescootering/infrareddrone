@@ -56,6 +56,7 @@ writes those missing or out of date first (``apply_to_manifest``).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -318,6 +319,183 @@ def lut8(balance: Balance, band: str) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+#  EXIF Exposure Compensation (Phase 3.2)
+# ---------------------------------------------------------------------------
+def exif_exposure_factor(exif_dict: dict) -> float:
+    """
+    Calcule le facteur d'exposition : (t × S/100) / f_N²
+
+    Élimine l'effet du temps de pose, ISO et ouverture pour normaliser
+    les images à une exposition de référence.
+
+    Paramètres EXIF attendus :
+      ExposureTime (float ou str): temps pose en secondes (ex: "1/240" ou 0.00416...)
+      ISO (int): sensibilité ISO
+      FNumber (float): ouverture (ex: 2.8)
+
+    Valeurs par défaut (DJI Mavic Air 2 typique):
+      t=1/240s, ISO=100, f=2.8
+
+    Returns:
+      float: facteur d'exposition normalisé
+    """
+    # ExposureTime peut être string "1/240" ou float
+    t = exif_dict.get('ExposureTime', 1/240)
+    if isinstance(t, str):
+        try:
+            if '/' in t:
+                num, den = t.split('/')
+                t = float(num) / float(den)
+            else:
+                t = float(t)
+        except (ValueError, ZeroDivisionError):
+            t = 1/240  # Fallback
+
+    s = float(exif_dict.get('ISO', 100))
+    f_n = float(exif_dict.get('FNumber', 2.8))
+
+    if f_n <= 0 or s <= 0:
+        return 1.0  # Fallback : pas de normalization
+
+    factor = (t * s / 100.0) / (f_n ** 2)
+    return factor
+
+
+def get_exif_for_band(mission: Path, number: int, band_index: int) -> Optional[dict]:
+    """Get EXIF data for a specific band (Phase 3.2 bug fix).
+
+    Maps:
+      band_index 0,1,2 (R,G,B) → AerialPhotography/VIS/VIS_XXXX.exif
+      band_index 3 (NIR)      → AerialPhotography/NIR/NIR_XXXX.exif
+
+    Returns:
+      dict: EXIF data, or None if file not found/readable
+    """
+    mission = Path(mission)
+    try:
+        if band_index < 3:  # R, G, B from DJI
+            exif_path = mission / "AerialPhotography" / "VIS" / f"VIS_{number:04d}.exif"
+        else:  # NIR from SJCam
+            exif_path = mission / "AerialPhotography" / "NIR" / f"NIR_{number:04d}.exif"
+
+        if exif_path.exists():
+            with open(exif_path, encoding='utf-8') as f:
+                return json.load(f)
+    except Exception as e:
+        logging.debug(f"Cannot read EXIF for band {band_index} of image {number}: {e}")
+    return None
+
+
+def normalize_by_exif_per_band(mission: Path, number: int, bands: np.ndarray,
+                               reference_exif: Optional[dict] = None) -> Tuple[np.ndarray, dict]:
+    """Normalise bands by individual EXIF data (Phase 3.2 bug fix).
+
+    Each band (R,G,B,NIR) has its own EXIF file, may have different exposures.
+    Normalises all bands relative to the first (reference) image.
+
+    Parameters:
+      mission: Path to mission
+      number: Image number (IRD_XXXX)
+      bands: H x W x 4, uint16 (0-65535)
+      reference_exif: EXIF of reference image (defaults to first band's EXIF)
+
+    Returns:
+      (normalized_bands, exif_summary): Tuple of normalized array and EXIF metadata
+    """
+    mission = Path(mission)
+    exif_data_dict = {}
+
+    # Get EXIF for each band
+    exif_per_band = []
+    for band_idx in range(4):
+        exif = get_exif_for_band(mission, number, band_idx)
+        exif_per_band.append(exif)
+        if exif:
+            exif_data_dict[f"band_{band_idx}"] = exif
+
+    # Fallback: if reference_exif not provided, use first band's EXIF
+    if reference_exif is None and exif_per_band[0]:
+        reference_exif = exif_per_band[0]
+
+    if reference_exif is None:
+        logging.warning(f"No EXIF data found for normalization of image {number}")
+        return bands, None
+
+    reference_factor = exif_exposure_factor(reference_exif)
+    normalized = bands.copy()
+
+    # Normalise each band with its own EXIF
+    for band_idx in range(4):
+        if exif_per_band[band_idx] is None:
+            logging.debug(f"No EXIF for band {band_idx}, skipping normalization")
+            continue
+
+        factor = exif_exposure_factor(exif_per_band[band_idx])
+        if abs(factor) < 1e-6:
+            continue
+
+        ratio = reference_factor / factor
+
+        # Normalise this band
+        band_data = normalized[:, :, band_idx]
+        if band_data.dtype == np.uint16:
+            normalized[:, :, band_idx] = np.clip(
+                band_data.astype(np.float32) * ratio, 0, 65535
+            ).astype(np.uint16)
+        else:
+            normalized[:, :, band_idx] = np.clip(band_data * ratio, 0, 1)
+
+        logging.debug(f"Band {band_idx}: factor={factor:.6f}, ratio={ratio:.4f}")
+
+    # Return summary: enabled + reference factor + per-band EXIF
+    summary = {
+        "enabled": True,
+        "reference_factor": float(reference_factor),
+        "reference_band": 0,  # Always normalize to first band (DJI Red)
+        "exif_data": exif_data_dict
+    }
+
+    return normalized, summary
+
+
+def normalize_by_exif(bands: np.ndarray, exif_dict: dict,
+                      reference_factor: Optional[float] = None) -> np.ndarray:
+    """
+    Normalise les bandes par factor d'exposition EXIF.
+
+    Élimine les variations d'exposition entre images (causées par temps pose,
+    ISO, ouverture). Permet de rendre les images comparables radiométriquement.
+
+    Paramètres:
+      bands: H x W x 4, soit uint16 (0-65535) ou float32 [0, 1]
+      exif_dict: dict avec ExposureTime, ISO, FNumber
+      reference_factor: factor de référence pour normalisation
+                        Si None, utilise le factor de cette image (pas de change)
+
+    Résultat: Bandes normalisées, même dtype que l'entrée
+    """
+    factor = exif_exposure_factor(exif_dict)
+
+    if reference_factor is None:
+        reference_factor = factor
+
+    if abs(factor) < 1e-6:
+        return bands  # Fallback : facteur invalide
+
+    ratio = reference_factor / factor
+
+    # Gérer both uint16 (0-65535) et float (0-1)
+    if bands.dtype == np.uint16:
+        # Multiplier en uint16, puis clipper
+        normalized = (bands.astype(np.float32) * ratio).astype(np.uint16)
+        return np.clip(normalized, 0, 65535).astype(np.uint16)
+    else:
+        # Float [0, 1]
+        normalized = bands * ratio
+        return np.clip(normalized, 0, 1)
+
+
+# ---------------------------------------------------------------------------
 #  Automatic NIR
 # ---------------------------------------------------------------------------
 def stats_copy(bands: np.ndarray) -> np.ndarray:
@@ -473,8 +651,19 @@ def _copy_metadata(pairs: Sequence[Tuple[Path, Path]]) -> None:
         raise OSError(f"ExifTool failed on the balanced images: {result.stderr.strip()[:300]}")
 
 
-def write_point(mission: Path, number: int, settings: Settings, metadata: bool = True) -> dict:
+def write_point(mission: Path, number: int, settings: Settings, metadata: bool = True,
+                use_exif_compensation: bool = False) -> dict:
     """Write the balanced bands of an image and its IRD_XXXX_bal.json.
+
+    Parameters:
+      mission: Path to mission
+      number: Image number (IRD_XXXX)
+      settings: Spectral balance settings
+      metadata: Copy metadata to balanced images
+      use_exif_compensation: Normalize by EXIF exposure factors (Phase 3.2)
+        If True, computes reference factor from DJI images and normalizes
+        all images relative to it before spectral balance.
+
     Returns the record written."""
     import cv2
     import shutil
@@ -484,12 +673,28 @@ def write_point(mission: Path, number: int, settings: Settings, metadata: bool =
     for path in sources:
         if not path.is_file():
             raise FileNotFoundError(f"{path.name} is missing (Step 4 writes it)")
+
     signatures = [_signature(p) for p in sources]
     bands = read_bands(sources)
+
+    # Phase 3.2: EXIF Compensation (optional) - BUG FIX: per-band EXIF
+    exif_compensation_record = None
+    if use_exif_compensation:
+        try:
+            bands, exif_summary = normalize_by_exif_per_band(mission, number, bands)
+            if exif_summary and exif_summary.get("enabled"):
+                exif_compensation_record = exif_summary
+                logging.info(f"EXIF compensation applied: ref_factor={exif_summary['reference_factor']:.6f}")
+            else:
+                logging.warning(f"EXIF compensation could not be applied for image {number}")
+        except Exception as e:
+            logging.warning(f"EXIF compensation failed for image {number}: {e}")
+
     balance = settings.balance_for(number)
     applied = effective(balance, stats_copy(bands))
     out = apply(applied, bands)
     del bands
+
     targets = balanced_paths(mission, number)
     targets[0].parent.mkdir(parents=True, exist_ok=True)
     record_path(mission, number).unlink(missing_ok=True)       # incomplete until the record is written
@@ -503,6 +708,7 @@ def write_point(mission: Path, number: int, settings: Settings, metadata: bool =
         os.replace(tmp, target)
     for sidecar in sources[0].parent.glob(f"IRD_{number:04d}_*.exif"):
         shutil.copy2(sidecar, targets[0].parent / sidecar.name)
+
     record = {
         "version": VERSION,
         "image": f"IRD_{number:04d}",
@@ -512,6 +718,7 @@ def write_point(mission: Path, number: int, settings: Settings, metadata: bool =
         "applied": applied.to_json(),
         "sources": signatures,
         "source_files": [str(p.relative_to(mission)) for p in sources],
+        "exif_compensation": exif_compensation_record if use_exif_compensation else None
     }
     _write_json(record_path(mission, number), record)
     return record
@@ -533,10 +740,18 @@ def number_of(path) -> Optional[int]:
 
 
 def apply_to_manifest(mission: Path, manifest: dict, log: Callable[[str], None] = print,
-                      should_stop: Optional[Callable[[], bool]] = None) -> Optional[dict]:
+                      should_stop: Optional[Callable[[], bool]] = None,
+                      use_exif_compensation: bool = False) -> Optional[dict]:
     """With a balance set, give the map the balanced bands: those missing or
     out of date are written first, then the files of each image of the
     selection (``manifest["image_quartets"]``) point to them.
+
+    Parameters:
+      mission: Path to mission
+      manifest: Manifest dict with image_quartets
+      log: Logging function (e.g., print)
+      should_stop: Optional callable to check for stop signal
+      use_exif_compensation: Apply EXIF exposure compensation (Phase 3.2)
 
     Returns a summary {"written", "up_to_date", "images"} (None: no balance,
     the map uses the original bands)."""
@@ -559,7 +774,7 @@ def apply_to_manifest(mission: Path, manifest: dict, log: Callable[[str], None] 
             if should_stop is not None and should_stop():
                 raise InterruptedError("Spectral balance stopped")
             log(f"Spectral balance: IRD_{number:04d} ({k + 1}/{len(quartets)})")
-            write_point(mission, number, settings)
+            write_point(mission, number, settings, use_exif_compensation=use_exif_compensation)
             written += 1
         quartet["files"] = {band: str(path.resolve())
                             for band, path in zip(BANDS, balanced_paths(mission, number))}
