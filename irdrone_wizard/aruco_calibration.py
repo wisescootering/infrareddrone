@@ -89,6 +89,8 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
     mission_path = Path(mission_path)
 
     try:
+        from image_io import imread, imwrite
+
         # Read shoot_points.json
         shoot_points_file = mission_path / "AerialPhotography" / "shoot_points.json"
         if not shoot_points_file.exists():
@@ -103,20 +105,24 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
             logging.warning("No shoot points found in shoot_points.json")
             return None
 
-        # Create output folder for ArUco quadruplets
+        # Load calibrations
+        cal_dji = load_zhang_calibration('DJI')
+        cal_sjcam = load_zhang_calibration('sjcam')
+
+        if not cal_dji or not cal_sjcam:
+            logging.warning("Cannot load Zhang calibrations - skipping TIF creation")
+            return 0
+
+        # Create output folder
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         aruco_folder.mkdir(parents=True, exist_ok=True)
 
         logging.info(f"Creating ArUco quadruplets in {aruco_folder}")
         logging.info(f"Total shoot points: {len(shoot_points)}")
 
-        # TODO: Load Zhang calibrations for DJI (VIS) and SJCam (NIR)
-        # TODO: For each shoot_point:
-        #   1. Load VIS DNG and NIR DNG
-        #   2. Undistort both
-        #   3. Create 4-band TIF in aruco_folder
-
         created_count = 0
+        aerial_photo = mission_path / "AerialPhotography"
+
         for idx, shoot_point in enumerate(shoot_points):
             vis_info = shoot_point.get("VIS")
             nir_list = shoot_point.get("NIR", [])
@@ -125,8 +131,52 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
                 logging.warning(f"Shoot point {idx}: missing VIS or NIR data")
                 continue
 
-            # TODO: Implement TIF creation from VIS + NIR nearest
-            created_count += 1
+            try:
+                # Load VIS (Red channel only from DNG)
+                vis_path = aerial_photo / "VIS" / vis_info["FileName"]
+                vis_raw = imread(str(vis_path), cv2.IMREAD_UNCHANGED)
+                if vis_raw is None:
+                    logging.warning(f"Cannot read VIS: {vis_path}")
+                    continue
+
+                # Load NIR nearest (rank 1)
+                nir_info = next((n for n in nir_list if n.get("rank") == 1), nir_list[0])
+                nir_path = aerial_photo / "NIR" / nir_info["FileName"]
+                nir_raw = imread(str(nir_path), cv2.IMREAD_UNCHANGED)
+                if nir_raw is None:
+                    logging.warning(f"Cannot read NIR: {nir_path}")
+                    continue
+
+                # Undistort both
+                vis_undist = undistort_image(vis_raw, cal_dji)
+                nir_undist = undistort_image(nir_raw, cal_sjcam)
+
+                # Ensure same size
+                h, w = vis_undist.shape[:2]
+                nir_undist = nir_undist[:h, :w]
+
+                # Create 4-band TIF (R, G, B from VIS red, NIR, NIR, NIR)
+                # For single-band sensors, duplicate the band
+                quadruplet = np.stack([
+                    vis_undist,  # Red
+                    vis_undist,  # Green (duplicate)
+                    vis_undist,  # Blue (duplicate)
+                    nir_undist   # NIR
+                ], axis=-1).astype(np.uint16)
+
+                # Save TIF
+                output_name = f"aruco_{vis_info['FileName'].split('_')[1].split('.')[0]}.tif"
+                output_path = aruco_folder / output_name
+
+                if imwrite(str(output_path), quadruplet):
+                    logging.info(f"Created: {output_name}")
+                    created_count += 1
+                else:
+                    logging.warning(f"Failed to write: {output_path}")
+
+            except Exception as e:
+                logging.warning(f"Shoot point {idx}: {e}")
+                continue
 
         logging.info(f"ArUco quadruplets creation complete: {created_count} pairs")
         return created_count

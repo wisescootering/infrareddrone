@@ -70,8 +70,16 @@ def rawtherapee_environment():
     return cf.rawtherapee_environment(rawtherapee_threads)
 
 
-def load_dng(path, template="DJI_neutral.pp3"):
+def load_dng(path, template="DJI_neutral.pp3", linear=False):
+    # Si linear=True, utiliser le profil _linear.pp3
+    if linear and not template.endswith("_linear.pp3"):
+        template = template.replace(".pp3", "_linear.pp3")
+
     out_file = cached_tif(path)
+    # Les fichiers cache linéaires et gamma-encodés sont différents
+    if linear:
+        out_file = out_file.replace("_RawTherapee.tif", "_RawTherapee_linear.tif")
+
     if osp.isfile(out_file):
         try:
             return load_tif(out_file), out_file
@@ -361,17 +369,21 @@ class Image:
             copy_metadata(self.path, path)
         return
     def save_multispectral(self, path, bands=[1, 2, 3, 4]):
-        """bands:
+        """Sauvegarde les bandes LINÉAIRES pour analyse scientifique (NDVI, radiométrie).
+        bands:
         1 : Red
         2 : Green
         3 : Blue
-        4 : NIR 
+        4 : NIR
         """
         assert isinstance(path, Path)
-        for ch in range(self._data.shape[2]):
-            file_name =  str(path.stem) + f"_{ch+1}"
-            pth_channel = (path.parent/ file_name).with_suffix(".tif")
-            image_io.imwrite(str(pth_channel), to_16bit(self._data[:, :, ch]), TIFF_UNCOMPRESSED)
+        # Utiliser _lineardata pour sauvegarder en linéaire (pour NDVI, radiométrie)
+        linear_data = self._lineardata if self._lineardata is not None else self._data
+        for ch in range(linear_data.shape[2]):
+            file_name = str(path.stem) + f"_{ch+1}"
+            pth_channel = (path.parent / file_name).with_suffix(".tif")
+            image_io.imwrite(str(pth_channel), to_16bit(linear_data[:, :, ch]), TIFF_UNCOMPRESSED)
+            logging.info(f"Saved linear band {bands[ch]} to {pth_channel}")
             copy_metadata(self.path, pth_channel)
             xmp_band_metadata(pth_channel, band_index=bands[ch])
 
@@ -495,23 +507,32 @@ class Image:
     lineardata = property(get_lineardata)
     
     def convert_sjcam_dng(self, dng_file):
-        rawimg, proxypth = load_dng(dng_file, template="SJCAM.pp3")
-        self.proxy = [dng_file, proxypth]
+        # Charger version LINÉAIRE pour la science
+        rawimg_linear, proxypth_linear = load_dng(dng_file, template="SJCAM.pp3", linear=True)
+
+        # Charger version gamma-encodée pour l'affichage
+        rawimg_display, proxypth_display = load_dng(dng_file, template="SJCAM.pp3", linear=False)
+
+        self.proxy = [dng_file, proxypth_linear, proxypth_display]
+
+        # === Traitement VERSION LINÉAIRE (science) ===
         bp_sjcam = np.float32(0.255)
-        rawimg -= bp_sjcam
+        rawimg_linear -= bp_sjcam  # Maintenant physiquement significatif !
+
         if self.shading_correction:
             global shading_correction_M20
             if shading_correction_M20 is None:
                 shading_correction_M20 = get_polar_shading_map(
-                    img_shape=rawimg.shape,
+                    img_shape=rawimg_linear.shape,
                     calib=SJCAM_M20_PROFILE_CONTROL_POINTS
                 ).astype(np.float32)
-                # print("LOADING SHADING CALIB")
-            rawimg *= shading_correction_M20
-        np.clip(rawimg, 0., 1., out=rawimg)
-        # self._data = ((rawimg.clip(0., 1.)**(gamma)).clip(0., 1.)*255).astype(np.uint8)
-        self._data = contrast_stretching_8bit(rawimg)[0]
-        self._lineardata = rawimg
+            rawimg_linear *= shading_correction_M20
+
+        np.clip(rawimg_linear, 0., 1., out=rawimg_linear)
+        self._lineardata = rawimg_linear  # VRAI linéaire maintenant
+
+        # === Traitement VERSION GAMMA (affichage) ===
+        self._data = contrast_stretching_8bit(rawimg_display)[0]
     
     def get_data(self):
         if self._data is None:
@@ -521,9 +542,15 @@ class Image:
                 if "NIR" in osp.basename(self.path): # New case for pre-computed SJCam
                     self.convert_sjcam_dng(self.path)
                 else:
-                    rawimg, proxypth = load_dng(self.path, template="DJI_neutral.pp3") # COLOR MATRIX IS APPLIED, LINEAR
-                    self.proxy = [proxypth]
-                    # lens shading correction for DJI
+                    # Version LINÉAIRE pour la science
+                    rawimg_linear, proxypth_linear = load_dng(self.path, template="DJI_neutral.pp3", linear=True)
+
+                    # Version gamma-encodée pour l'affichage
+                    rawimg_display, proxypth_display = load_dng(self.path, template="DJI_neutral.pp3", linear=False)
+
+                    self.proxy = [proxypth_linear, proxypth_display]
+
+                    # === Correction vignetage sur VERSION LINÉAIRE ===
                     if self.shading_correction:
                         global shading_correction_DJI
                         if shading_correction_DJI is None:
@@ -532,12 +559,15 @@ class Image:
                                                     "shading_calibration.npy"))
                             )
                             shading_correction_DJI = cv2.resize(
-                                shading_correction_DJI, (rawimg.shape[1], rawimg.shape[0])).astype(np.float32)
-                        rawimg *= shading_correction_DJI
-                        np.clip(rawimg, 0., 1., out=rawimg)
-                    # self._data = ((rawimg**(gamma)).clip(0., 1.)*255).astype(np.uint8)
-                    self._data = contrast_stretching_8bit(rawimg.clip(0., 1.))[0]
-                    self._lineardata = rawimg
+                                shading_correction_DJI, (rawimg_linear.shape[1], rawimg_linear.shape[0])).astype(np.float32)
+                        rawimg_linear *= shading_correction_DJI
+                        np.clip(rawimg_linear, 0., 1., out=rawimg_linear)
+
+                    self._lineardata = rawimg_linear  # VRAI linéaire maintenant
+
+                    # === Affichage (gamma-encodé) ===
+                    self._data = contrast_stretching_8bit(rawimg_display.clip(0., 1.))[0]
+
 # -------------------------------------------------------------------------------------------------------- SJCAM M20 RAW
             elif str.lower(osp.basename(self.path)).endswith("raw"):
                 conv_dir = self.conv_dir
