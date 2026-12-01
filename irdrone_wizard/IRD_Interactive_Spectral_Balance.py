@@ -849,6 +849,7 @@ class SpectralBalanceDialog(QDialog):
         self.exif_compensation.setToolTip("Normalize image exposures using EXIF data (time, ISO, f-stop) "
                                           "before spectral balance. Eliminates exposure variations between images "
                                           "and improves radiometric coherence. Recommended when SJCam uses auto AE.")
+        self.exif_compensation.setChecked(True)  # ON by default (Phase 3.3+)
         self.exif_compensation.toggled.connect(self._on_exif_compensation)
         lay.addWidget(self.exif_compensation)
         self.rows = {
@@ -1092,7 +1093,7 @@ class SpectralBalanceDialog(QDialog):
         """Toggle EXIF compensation (Phase 3.2)"""
         # Store EXIF compensation flag in a custom attribute
         if not hasattr(self, '_use_exif_compensation'):
-            self._use_exif_compensation = False
+            self._use_exif_compensation = True  # ON by default (Phase 3.3+)
         self._use_exif_compensation = bool(on)
         # Invalidate before_image cache when EXIF state changes (bug fix)
         self._before.clear()
