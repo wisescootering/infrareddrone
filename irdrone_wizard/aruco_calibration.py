@@ -482,7 +482,7 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
     Save diagnostic images with detected ArUcos drawn.
 
     For each quadruplet, creates control images showing ArUco ID0 detection
-    per band, similar to Check_ARUCO folder.
+    per band, similar to Check_ARUCO folder. Draws red borders around detected regions.
 
     Parameters:
       mission_path: Path to mission
@@ -508,6 +508,7 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                 tif_path = aruco_folder / tif_name
                 quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
                 if quadruplet is None:
+                    logging.warning(f"Cannot read {tif_name} for diagnostics")
                     continue
 
                 # Extract base name
@@ -533,13 +534,21 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                         corners = detections[band_name].get("corners")
 
                         if center and corners:
-                            # Draw center
+                            # Draw center with red circle
                             cx, cy = int(center[0]), int(center[1])
-                            cv2.circle(band_color, (cx, cy), 5, (0, 255, 0), 2)
+                            cv2.circle(band_color, (cx, cy), 10, (0, 0, 255), 3)
 
-                            # Draw corners
+                            # Draw corners with red polygon
                             corners_arr = np.array(corners, dtype=np.int32)
-                            cv2.polylines(band_color, [corners_arr], True, (0, 255, 0), 2)
+                            cv2.polylines(band_color, [corners_arr], True, (0, 0, 255), 3)
+
+                            # Draw small cross at center
+                            cv2.line(band_color, (cx - 20, cy), (cx + 20, cy), (0, 0, 255), 2)
+                            cv2.line(band_color, (cx, cy - 20), (cx, cy + 20), (0, 0, 255), 2)
+                    else:
+                        # If not detected, draw text
+                        cv2.putText(band_color, "NO DETECTION", (50, 50),
+                                   cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
 
                     # Save diagnostic image
                     if band_idx < 3:
@@ -560,11 +569,11 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                 logging.warning(f"Error creating diagnostic for {tif_name}: {e}")
                 continue
 
-        logging.info(f"Diagnostic images saved: {saved_count}")
+        logging.info(f"✓ Diagnostic images saved: {saved_count}")
         return saved_count
 
     except Exception as e:
-        logging.error(f"Error creating diagnostic images: {e}")
+        logging.error(f"Error creating diagnostic images: {e}", exc_info=True)
         return 0
 
 
