@@ -14,6 +14,43 @@ import cv2
 import numpy as np
 
 
+def load_zhang_calibration(camera_name: str) -> Optional[Dict]:
+    """Load Zhang calibration parameters for camera.
+
+    Parameters:
+      camera_name: 'DJI', 'DJI_RAW', 'M20', 'M20_RAW', or 'sjcam'
+
+    Returns:
+      Calibration dict with 'mtx' (camera matrix) and 'dist' (distortion coeff)
+    """
+    camera_map = {
+        'DJI': 'DJI',
+        'DJI_RAW': 'DJI_RAW',
+        'M20': 'M20',
+        'M20_RAW': 'M20_RAW',
+        'sjcam': 'sjcam',
+        'SJCam': 'sjcam',
+        'SJCAM': 'sjcam',
+    }
+
+    folder_name = camera_map.get(camera_name)
+    if not folder_name:
+        logging.warning(f"Unknown camera: {camera_name}")
+        return None
+
+    try:
+        cal_file = Path(__file__).parent.parent / "calibration" / folder_name / "calibration.json"
+        if not cal_file.exists():
+            logging.warning(f"Calibration file not found: {cal_file}")
+            return None
+
+        with open(cal_file, 'r') as f:
+            return json.load(f)
+    except Exception as e:
+        logging.error(f"Error loading calibration: {e}")
+        return None
+
+
 def get_vis_nir_ranges(mission_path: Path) -> Tuple[Tuple[int, int], Tuple[int, int]]:
     """
     Extract VIS and NIR image ranges from flight_timeline.json.
