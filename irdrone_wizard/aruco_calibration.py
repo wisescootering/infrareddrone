@@ -389,10 +389,7 @@ def _fallback_identify_synchro_images(mission_path: Path) -> Dict[str, str]:
 
 def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
     """
-    Create TIF quadruplets from VIS/NIR pairing for ArUco calibration.
-
-    After Step 3 image pairing, creates 4-band TIF files from shoot_points
-    for ArUco ID0 detection (undistorted, linear data).
+    Create TIF quadruplets from VIS images ONLY (simplified for now).
 
     Parameters:
       mission_path: Path to mission
@@ -406,30 +403,25 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
         from image_io import imwrite
 
         logging.info("Identifying synchro images...")
-        # Identify synchro images only
         synchro_pairs = identify_synchro_images(mission_path)
         if not synchro_pairs:
-            logging.error("❌ No synchro image pairs identified - cannot continue")
+            logging.error("❌ No synchro image pairs identified")
             return None
 
         logging.info(f"✓ Found {len(synchro_pairs)} synchro pairs")
 
-        logging.info("Loading Zhang calibrations...")
-        # Load calibrations
+        logging.info("Loading Zhang calibration (VIS only)...")
         cal_dji = load_zhang_calibration('DJI')
-        cal_sjcam = load_zhang_calibration('sjcam')
-
-        if not cal_dji or not cal_sjcam:
-            logging.error("❌ Cannot load Zhang calibrations")
+        if not cal_dji:
+            logging.error("❌ Cannot load DJI calibration")
             return 0
 
-        logging.info("✓ Calibrations loaded")
+        logging.info("✓ Calibration loaded")
 
-        # Create output folder
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         aruco_folder.mkdir(parents=True, exist_ok=True)
 
-        logging.info(f"Creating TIF quadruplets in {aruco_folder}")
+        logging.info(f"Creating TIF quadruplets from VIS only (NIR skipped for now)")
 
         created_count = 0
         aerial_photo = mission_path / "AerialPhotography"
@@ -438,7 +430,7 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
             try:
                 logging.info(f"[{idx+1}/{len(synchro_pairs)}] Processing {vis_filename}...")
 
-                # Load VIS DNG as linear uint16
+                # Load VIS only
                 vis_path = aerial_photo / "VIS" / vis_filename
                 logging.debug(f"  Loading VIS: {vis_path.name}")
                 vis_raw = load_raw_dng(str(vis_path))
@@ -449,46 +441,24 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
                 logging.debug(f"  VIS loaded: shape={vis_raw.shape}, dtype={vis_raw.dtype}, "
                             f"min={vis_raw.min()}, max={vis_raw.max()}")
 
-                # Load NIR DNG as linear uint16
-                nir_path = aerial_photo / "NIR" / nir_filename
-                logging.debug(f"  Loading NIR: {nir_path.name}")
-                nir_raw = load_raw_dng(str(nir_path))
-                if nir_raw is None:
-                    logging.error(f"  ❌ Cannot read NIR: {nir_path.name}")
-                    continue
-
-                logging.debug(f"  NIR loaded: shape={nir_raw.shape}, dtype={nir_raw.dtype}, "
-                            f"min={nir_raw.min()}, max={nir_raw.max()}")
-
-                # Undistort both
-                logging.debug("  Undistorting...")
+                # Undistort
                 vis_undist = undistort_image(vis_raw, cal_dji)
-                nir_undist = undistort_image(nir_raw, cal_sjcam)
 
-                logging.debug(f"  After undistort: VIS shape={vis_undist.shape}, "
-                            f"NIR shape={nir_undist.shape}")
-
-                # Ensure same size
-                h, w = vis_undist.shape[:2]
-                nir_undist = nir_undist[:h, :w]
-
-                # Create 4-band TIF (R, G, B from VIS red, NIR, NIR, NIR)
-                # For single-band sensors, duplicate the band
-                logging.debug("  Stacking bands...")
+                # Create TIF with VIS only (all 4 bands same = grayscale representation)
+                # For now, all bands are VIS data (no NIR)
                 quadruplet = np.stack([
-                    vis_undist,  # Red
-                    vis_undist,  # Green (duplicate)
-                    vis_undist,  # Blue (duplicate)
-                    nir_undist   # NIR
+                    vis_undist,  # R
+                    vis_undist,  # G
+                    vis_undist,  # B
+                    vis_undist   # NIR placeholder (same as VIS for now)
                 ], axis=-1).astype(np.uint16)
 
-                logging.debug(f"  Quadruplet created: shape={quadruplet.shape}, dtype={quadruplet.dtype}")
+                logging.debug(f"  Quadruplet created: shape={quadruplet.shape}")
 
                 # Save TIF
                 output_name = f"aruco_{vis_filename.split('_')[1].split('.')[0]}.tif"
                 output_path = aruco_folder / output_name
 
-                logging.debug(f"  Writing TIF: {output_path.name}")
                 if imwrite(str(output_path), quadruplet):
                     logging.info(f"  ✓ Created: {output_name}")
                     created_count += 1
@@ -496,14 +466,14 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
                     logging.error(f"  ❌ Failed to write: {output_path}")
 
             except Exception as e:
-                logging.error(f"  ❌ Error processing {vis_filename}: {e}", exc_info=True)
+                logging.error(f"  ❌ Error: {e}", exc_info=True)
                 continue
 
-        logging.info(f"✓ ArUco quadruplets creation complete: {created_count} pairs created")
+        logging.info(f"✓ Created {created_count} quadruplets (VIS only)")
         return created_count
 
     except Exception as e:
-        logging.error(f"❌ Error creating ArUco quadruplets: {e}", exc_info=True)
+        logging.error(f"❌ Error: {e}", exc_info=True)
         return None
 
 
