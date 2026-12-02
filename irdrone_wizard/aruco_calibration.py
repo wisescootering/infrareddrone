@@ -645,42 +645,37 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
                 logging.info(f"  {vis_filename}...")
 
                 # Create JPEG for ArUco detection with high contrast profile
-                # Use VIS prefix to avoid name collisions with NIR
-                jpeg_name = f"aruco_VIS_{vis_num:04d}_detect.jpg"
-                jpeg_path = aruco_folder / jpeg_name
+                temp_jpeg_path = aruco_folder / f".tmp_VIS_{vis_num:04d}_detect.jpg"
 
-                cmd_jpeg = [rt_path, "-t", "-j95", "-o", str(jpeg_path)]
+                cmd_jpeg = [rt_path, "-t", "-j95", "-o", str(temp_jpeg_path)]
                 if aruco_profile.exists():
                     cmd_jpeg.extend(["-p", str(aruco_profile)])
                 cmd_jpeg.extend(["-c", str(vis_path)])
 
-                logging.debug(f"    Creating detection JPEG...")
+                logging.debug(f"    Creating stub image...")
                 result = subprocess.call(cmd_jpeg, env=rawtherapee_environment(None),
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                if jpeg_path.exists():
-                    logging.debug(f"    ✓ {jpeg_name}")
-
-                    # Create TIF stub from JPEG for diagnostic image creation
-                    # (not radiometrically perfect, just for visualization)
+                if temp_jpeg_path.exists():
+                    # Convert to grayscale TIF stub (single image, not per-band)
                     from image_io import imread, imwrite
-                    jpeg_data = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                    jpeg_data = imread(str(temp_jpeg_path), cv2.IMREAD_COLOR)
                     if jpeg_data is not None:
-                        # Convert 8-bit to 16-bit for compatibility with save_aruco_diagnostic_images
-                        tif_data_16 = (jpeg_data.astype(np.uint16) * 257)
+                        # Convert to grayscale uint16 for single detection
+                        gray_data = cv2.cvtColor(jpeg_data, cv2.COLOR_BGR2GRAY)
+                        gray_16 = (gray_data.astype(np.uint16) * 257)
 
-                        # Save as stub TIFs for each band (VIS creates R, G, B)
-                        for band_idx, band_name in enumerate(["R", "G", "B"]):
-                            if band_idx < tif_data_16.shape[2]:
-                                band_data = tif_data_16[:, :, band_idx]
-                                band_tif_name = f"aruco_VIS_{vis_num:04d}_{band_name}.tif"
-                                band_tif_path = aruco_folder / band_tif_name
-                                if imwrite(str(band_tif_path), band_data):
-                                    logging.debug(f"      stub: {band_tif_name}")
+                        # Save single grayscale TIF stub
+                        gray_tif_name = f"aruco_VIS_{vis_num:04d}_GRAY.tif"
+                        gray_tif_path = aruco_folder / gray_tif_name
+                        if imwrite(str(gray_tif_path), gray_16):
+                            logging.debug(f"      ✓ {gray_tif_name}")
+                            created_vis += 1
 
-                    created_vis += 1
+                        # Clean up temp JPEG
+                        temp_jpeg_path.unlink(missing_ok=True)
                 else:
-                    logging.error(f"    ❌ Failed to create JPEG (exit code {result})")
+                    logging.error(f"    ❌ Failed to create stub (exit code {result})")
 
             except Exception as e:
                 logging.error(f"    ❌ Error: {e}")
@@ -702,46 +697,44 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
                 logging.info(f"  {nir_filename}...")
 
                 # Create JPEG for ArUco detection
-                # Use NIR prefix to avoid name collisions with VIS
-                jpeg_name = f"aruco_NIR_{nir_num:04d}_detect.jpg"
-                jpeg_path = aruco_folder / jpeg_name
+                temp_jpeg_path = nir_path.parent / f".tmp_NIR_{nir_num:04d}_detect.jpg"
 
-                cmd_jpeg = [rt_path, "-t", "-j95", "-o", str(jpeg_path)]
+                cmd_jpeg = [rt_path, "-t", "-j95", "-o", str(temp_jpeg_path)]
                 if aruco_profile.exists():
                     cmd_jpeg.extend(["-p", str(aruco_profile)])
                 cmd_jpeg.extend(["-c", str(nir_path)])
 
-                logging.debug(f"    Creating detection JPEG...")
+                logging.debug(f"    Creating stub image...")
                 result = subprocess.call(cmd_jpeg, env=rawtherapee_environment(None),
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                if jpeg_path.exists():
-                    logging.debug(f"    ✓ {jpeg_name}")
-
-                    # Create TIF stub from JPEG for diagnostic image creation
+                if temp_jpeg_path.exists():
+                    # Convert to grayscale TIF stub (single image)
                     from image_io import imread, imwrite
-                    jpeg_data = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                    jpeg_data = imread(str(temp_jpeg_path), cv2.IMREAD_COLOR)
                     if jpeg_data is not None:
-                        # Convert 8-bit to 16-bit for compatibility with save_aruco_diagnostic_images
-                        tif_data_16 = (jpeg_data.astype(np.uint16) * 257)
+                        # Convert to grayscale uint16
+                        gray_data = cv2.cvtColor(jpeg_data, cv2.COLOR_BGR2GRAY)
+                        gray_16 = (gray_data.astype(np.uint16) * 257)
 
-                        # Save as stub TIF for NIR (blue channel only)
-                        blue_channel_16 = tif_data_16[:, :, 0]  # B is at index 0 in BGR
-                        nir_tif_name = f"aruco_NIR_{nir_num:04d}_NIR.tif"
-                        nir_tif_path = aruco_folder / nir_tif_name
-                        if imwrite(str(nir_tif_path), blue_channel_16):
-                            logging.debug(f"      stub: {nir_tif_name}")
+                        # Save single grayscale TIF stub
+                        gray_tif_name = f"aruco_NIR_{nir_num:04d}_GRAY.tif"
+                        gray_tif_path = aruco_folder / gray_tif_name
+                        if imwrite(str(gray_tif_path), gray_16):
+                            logging.debug(f"      ✓ {gray_tif_name}")
+                            created_nir += 1
 
-                    created_nir += 1
+                        # Clean up temp JPEG
+                        temp_jpeg_path.unlink(missing_ok=True)
                 else:
-                    logging.error(f"    ❌ Failed to create JPEG (exit code {result})")
+                    logging.error(f"    ❌ Failed to create stub (exit code {result})")
 
             except Exception as e:
                 logging.error(f"    ❌ Error: {e}")
                 continue
 
-        logging.info(f"\n✓ Created {created_vis} VIS + {created_nir} NIR detection JPEGs")
-        logging.info(f"   JPEGs stored in: {aruco_folder}")
+        logging.info(f"\n✓ Created {created_vis} VIS + {created_nir} NIR grayscale stub images")
+        logging.info(f"   Stubs stored in: {aruco_folder}")
         logging.info(f"   Diagnostic images in: {mission_path / 'Synchro' / 'radiometric_check'}")
 
         return created_vis, created_nir
@@ -759,7 +752,7 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
     Save diagnostic images with ArUco and checkerboard squares drawn.
 
     Handles both VIS (aruco_VIS_NNNN) and NIR (aruco_NIR_ZZZZ) keys.
-    For VIS: creates R/G/B diagnostics. For NIR: creates B diagnostic only.
+    For each modality: processes single grayscale image, applies detection once.
     """
     try:
         from image_io import imread, imwrite
@@ -778,86 +771,78 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                 if key.startswith("aruco_VIS_"):
                     is_vis = True
                     num_str = key.replace("aruco_VIS_", "")
-                    bands_to_process = [(0, "R"), (1, "G"), (2, "B")]
+                    gray_tif_name = f"aruco_VIS_{num_str}_GRAY.tif"
                 elif key.startswith("aruco_NIR_"):
                     is_vis = False
                     num_str = key.replace("aruco_NIR_", "")
-                    bands_to_process = [(3, "NIR")]  # NIR uses band index 3
+                    gray_tif_name = f"aruco_NIR_{num_str}_GRAY.tif"
                 else:
                     logging.warning(f"Unknown key format: {key}")
                     continue
 
-                # For each band, load per-band TIF and draw detection
-                for band_idx, band_name in bands_to_process:
-                    if is_vis:
-                        # VIS files: aruco_VIS_NNNN_R.tif
-                        band_tif_name = f"aruco_VIS_{num_str}_{band_name}.tif"
-                    else:
-                        # NIR files: aruco_NIR_ZZZZ_NIR.tif
-                        band_tif_name = f"aruco_NIR_{num_str}_NIR.tif"
+                # Load single grayscale TIF
+                gray_path = aruco_folder / gray_tif_name
 
-                    band_path = aruco_folder / band_tif_name
+                if not gray_path.exists():
+                    logging.debug(f"Cannot find {gray_tif_name}")
+                    continue
 
-                    if not band_path.exists():
-                        logging.debug(f"Cannot find {band_tif_name}")
-                        continue
+                gray_band = imread(str(gray_path), cv2.IMREAD_UNCHANGED)
+                if gray_band is None:
+                    logging.warning(f"Cannot read {gray_tif_name}")
+                    continue
 
-                    band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
-                    if band is None:
-                        logging.warning(f"Cannot read {band_tif_name}")
-                        continue
+                # Normalize to uint8 for display
+                if gray_band.dtype == np.uint16:
+                    band_disp = (gray_band.astype(np.float32) / 256).astype(np.uint8)
+                else:
+                    band_disp = gray_band.astype(np.uint8)
 
-                    # Normalize to uint8 for display
-                    if band.dtype == np.uint16:
-                        band_disp = (band.astype(np.float32) / 256).astype(np.uint8)
-                    else:
-                        band_disp = band.astype(np.uint8)
+                # Convert to BGR for drawing (3 channels)
+                band_color = cv2.cvtColor(band_disp, cv2.COLOR_GRAY2BGR)
 
-                    # Convert to BGR for drawing
-                    band_color = cv2.cvtColor(band_disp, cv2.COLOR_GRAY2BGR)
+                # Draw ArUco and checkerboard if detected (use band_0 as reference)
+                band_key = "band_0"
+                if band_key in detections and detections[band_key].get("detected"):
+                    center = detections[band_key].get("center")
+                    corners = detections[band_key].get("corners")
 
-                    # Draw ArUco and checkerboard if detected
-                    band_key = f"band_{band_idx}"
-                    if band_key in detections and detections[band_key].get("detected"):
-                        center = detections[band_key].get("center")
-                        corners = detections[band_key].get("corners")
+                    if center and corners:
+                        # Draw ArUco corners and center
+                        cx, cy = int(center[0]), int(center[1])
+                        cv2.circle(band_color, (cx, cy), 10, (0, 0, 255), 3)
 
-                        if center and corners:
-                            # Draw ArUco corners and center
-                            cx, cy = int(center[0]), int(center[1])
-                            cv2.circle(band_color, (cx, cy), 10, (0, 0, 255), 3)
+                        corners_arr = np.array(corners, dtype=np.int32)
+                        cv2.polylines(band_color, [corners_arr], True, (0, 0, 255), 3)
 
-                            corners_arr = np.array(corners, dtype=np.int32)
-                            cv2.polylines(band_color, [corners_arr], True, (0, 0, 255), 3)
+                        # Draw small cross at ArUco center
+                        cv2.line(band_color, (cx - 20, cy), (cx + 20, cy), (0, 0, 255), 2)
+                        cv2.line(band_color, (cx, cy - 20), (cx, cy + 20), (0, 0, 255), 2)
 
-                            # Draw small cross at ArUco center
-                            cv2.line(band_color, (cx - 20, cy), (cx + 20, cy), (0, 0, 255), 2)
-                            cv2.line(band_color, (cx, cy - 20), (cx, cy + 20), (0, 0, 255), 2)
+                        # Locate and draw checkerboard squares
+                        square_centers = locate_aruco_checkerboard_squares(corners_arr.astype(np.float32))
+                        if square_centers is not None and len(square_centers) == 16:
+                            for sq_idx, (sq_x, sq_y) in enumerate(square_centers):
+                                sq_x, sq_y = int(sq_x), int(sq_y)
+                                cv2.line(band_color, (sq_x - 5, sq_y), (sq_x + 5, sq_y), (255, 255, 0), 1)
+                                cv2.line(band_color, (sq_x, sq_y - 5), (sq_x, sq_y + 5), (255, 255, 0), 1)
+                                cv2.circle(band_color, (sq_x, sq_y), 3, (255, 255, 0), 1)
+                        else:
+                            logging.warning(f"Could not locate checkerboard squares for {key}")
+                else:
+                    cv2.putText(band_color, "NO DETECTION", (50, 50),
+                               cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
 
-                            # Locate and draw checkerboard squares
-                            square_centers = locate_aruco_checkerboard_squares(corners_arr.astype(np.float32))
-                            if square_centers is not None and len(square_centers) == 16:
-                                for sq_idx, (sq_x, sq_y) in enumerate(square_centers):
-                                    sq_x, sq_y = int(sq_x), int(sq_y)
-                                    cv2.line(band_color, (sq_x - 5, sq_y), (sq_x + 5, sq_y), (255, 255, 0), 1)
-                                    cv2.line(band_color, (sq_x, sq_y - 5), (sq_x, sq_y + 5), (255, 255, 0), 1)
-                                    cv2.circle(band_color, (sq_x, sq_y), 3, (255, 255, 0), 1)
-                            else:
-                                logging.warning(f"Could not locate checkerboard squares for {key}")
-                    else:
-                        cv2.putText(band_color, "NO DETECTION", (50, 50),
-                                   cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                # Save diagnostic image
+                modality = "VIS" if is_vis else "NIR"
+                output_name = f"{modality}_{num_str}_radiometric.jpg"
+                output_path = check_folder / output_name
 
-                    # Save diagnostic image
-                    modality = "VIS" if is_vis else "NIR"
-                    output_name = f"{modality}_{num_str}_{band_name}_radiometric.jpg"
-                    output_path = check_folder / output_name
-
-                    if imwrite(str(output_path), band_color):
-                        logging.debug(f"Saved: {output_name}")
-                        saved_count += 1
-                    else:
-                        logging.warning(f"Failed to save: {output_path}")
+                if imwrite(str(output_path), band_color):
+                    logging.debug(f"Saved: {output_name}")
+                    saved_count += 1
+                else:
+                    logging.warning(f"Failed to save: {output_path}")
 
             except Exception as e:
                 logging.warning(f"Error creating diagnostic for {key}: {e}")
@@ -1235,11 +1220,11 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                 if key.startswith("aruco_VIS_"):
                     is_vis = True
                     num_str = key.replace("aruco_VIS_", "")
-                    bands_to_process = [(0, "R"), (1, "G"), (2, "B")]
+                    gray_tif_name = f"aruco_VIS_{num_str}_GRAY.tif"
                 elif key.startswith("aruco_NIR_"):
                     is_vis = False
                     num_str = key.replace("aruco_NIR_", "")
-                    bands_to_process = [(3, "NIR")]
+                    gray_tif_name = f"aruco_NIR_{num_str}_GRAY.tif"
                 else:
                     logging.warning(f"Unknown key format: {key}")
                     continue
@@ -1271,37 +1256,26 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
 
                 logging.debug(f"{key}: Located 16 checkerboard squares")
 
-                # Extract values per band
-                band_results = {}
-                for band_idx, band_name in bands_to_process:
-                    if is_vis:
-                        # VIS files: aruco_VIS_NNNN_R.tif
-                        band_tif_name = f"aruco_VIS_{num_str}_{band_name}.tif"
-                    else:
-                        # NIR files: aruco_NIR_ZZZZ_NIR.tif
-                        band_tif_name = f"aruco_NIR_{num_str}_NIR.tif"
+                # Load single grayscale TIF and extract values
+                band_path = aruco_folder / gray_tif_name
 
-                    band_path = aruco_folder / band_tif_name
+                if not band_path.exists():
+                    logging.warning(f"Cannot find {gray_tif_name}")
+                    results[key] = {"error": f"File not found: {gray_tif_name}"}
+                    continue
 
-                    if not band_path.exists():
-                        logging.warning(f"Cannot find {band_tif_name}")
-                        band_results[f"band_{band_idx}"] = {"success": False, "error": "File not found"}
-                        continue
+                band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
+                if band is None:
+                    logging.warning(f"Cannot read {gray_tif_name}")
+                    results[key] = {"error": "Cannot read grayscale TIF"}
+                    continue
 
-                    band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
-                    if band is None:
-                        logging.warning(f"Cannot read {band_tif_name}")
-                        band_results[f"band_{band_idx}"] = {"success": False, "error": "Cannot read"}
-                        continue
-
-                    # Extract ArUco square values from this band
-                    square_values = extract_aruco_square_values(band, square_centers)
-                    if square_values:
-                        band_results[f"band_{band_idx}"] = square_values
-                    else:
-                        band_results[f"band_{band_idx}"] = {"success": False, "error": "Extraction failed"}
-
-                results[key] = band_results
+                # Extract ArUco square values from grayscale image
+                square_values = extract_aruco_square_values(band, square_centers)
+                if square_values:
+                    results[key] = {"band_0": square_values}
+                else:
+                    results[key] = {"error": "Extraction failed"}
 
             except Exception as e:
                 logging.warning(f"{key}: {e}")
