@@ -758,40 +758,48 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
     """
     Save diagnostic images with ArUco and checkerboard squares drawn.
 
-    For each per-band TIF, creates diagnostic images showing:
-    - ArUco marker detection (corners and center)
-    - 16 checkerboard squares with cross marks at centers
-
-    Parameters:
-      mission_path: Path to mission
-      aruco_detections: Results from detect_aruco_id0_in_quadruplets()
-
-    Returns:
-      Number of diagnostic images saved
+    Handles both VIS (aruco_VIS_NNNN) and NIR (aruco_NIR_ZZZZ) keys.
+    For VIS: creates R/G/B diagnostics. For NIR: creates B diagnostic only.
     """
     try:
         from image_io import imread, imwrite
 
-        # Use radiometric_check folder for diagnostics
         check_folder = mission_path / "Synchro" / "radiometric_check"
         check_folder.mkdir(parents=True, exist_ok=True)
 
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         saved_count = 0
-        band_names = ["R", "G", "B", "NIR"]
 
         logging.info(f"Creating diagnostic images in {check_folder}")
 
-        for image_id, detections in aruco_detections.items():
+        for key, detections in aruco_detections.items():
             try:
+                # Parse key: aruco_VIS_NNNN or aruco_NIR_ZZZZ
+                if key.startswith("aruco_VIS_"):
+                    is_vis = True
+                    num_str = key.replace("aruco_VIS_", "")
+                    bands_to_process = [(0, "R"), (1, "G"), (2, "B")]
+                elif key.startswith("aruco_NIR_"):
+                    is_vis = False
+                    num_str = key.replace("aruco_NIR_", "")
+                    bands_to_process = [(3, "NIR")]  # NIR uses band index 3
+                else:
+                    logging.warning(f"Unknown key format: {key}")
+                    continue
+
                 # For each band, load per-band TIF and draw detection
-                for band_idx, band_name in enumerate(band_names):
-                    # Load single-band TIF: aruco_0005_R.tif, etc.
-                    band_tif_name = f"{image_id}_{band_name}.tif"
+                for band_idx, band_name in bands_to_process:
+                    if is_vis:
+                        # VIS files: aruco_NNNN_R.tif
+                        band_tif_name = f"aruco_{num_str}_{band_name}.tif"
+                    else:
+                        # NIR files: aruco_ZZZZ_NIR.tif
+                        band_tif_name = f"aruco_{num_str}_NIR.tif"
+
                     band_path = aruco_folder / band_tif_name
 
                     if not band_path.exists():
-                        logging.warning(f"Cannot find {band_tif_name}")
+                        logging.debug(f"Cannot find {band_tif_name}")
                         continue
 
                     band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
@@ -831,20 +839,18 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                             if square_centers is not None and len(square_centers) == 16:
                                 for sq_idx, (sq_x, sq_y) in enumerate(square_centers):
                                     sq_x, sq_y = int(sq_x), int(sq_y)
-                                    # Draw small cyan cross at each square center
                                     cv2.line(band_color, (sq_x - 5, sq_y), (sq_x + 5, sq_y), (255, 255, 0), 1)
                                     cv2.line(band_color, (sq_x, sq_y - 5), (sq_x, sq_y + 5), (255, 255, 0), 1)
-                                    # Small circle at square center for visibility
                                     cv2.circle(band_color, (sq_x, sq_y), 3, (255, 255, 0), 1)
                             else:
-                                logging.warning(f"Could not locate checkerboard squares for {image_id}")
+                                logging.warning(f"Could not locate checkerboard squares for {key}")
                     else:
-                        # If not detected, draw text
                         cv2.putText(band_color, "NO DETECTION", (50, 50),
                                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
 
                     # Save diagnostic image
-                    output_name = f"VIS_{image_id.replace('aruco_', '')}_{band_name}_radiometric.jpg"
+                    modality = "VIS" if is_vis else "NIR"
+                    output_name = f"{modality}_{num_str}_{band_name}_radiometric.jpg"
                     output_path = check_folder / output_name
 
                     if imwrite(str(output_path), band_color):
@@ -854,7 +860,7 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                         logging.warning(f"Failed to save: {output_path}")
 
             except Exception as e:
-                logging.warning(f"Error creating diagnostic for {image_id}: {e}")
+                logging.warning(f"Error creating diagnostic for {key}: {e}")
                 continue
 
         logging.info(f"✓ Diagnostic images saved: {saved_count} in {check_folder}")
@@ -867,10 +873,10 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
 
 def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
     """
-    Detect ArUco ID0 using Aruco_Detection.pp3 JPEG (not TIF).
+    Detect ArUco ID0 in both VIS and NIR images using ranges from flight_timeline.json.
 
-    Key: JPEG and TIF have SAME geometry (undistort, size).
-    Coordinates detected in JPEG map directly to TIF for radiometry.
+    Uses Aruco_Detection.pp3 JPEG for detection (not TIF).
+    Returns detection results with VIS_/NIR_ prefixes to avoid collisions.
     """
     import subprocess
     from config import require_tool, rawtherapee_environment
@@ -880,53 +886,50 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
     try:
         from image_io import imread
 
-        aerial_photo = mission_path / "AerialPhotography" / "VIS"
+        # Get VIS and NIR ranges from flight_timeline.json
+        vis_range, nir_range = get_vis_nir_ranges(mission_path)
+        if vis_range is None or nir_range is None:
+            logging.error("❌ Cannot read VIS/NIR ranges")
+            return {}
 
-        # Use DICT_4X4_50 (not DICT_6X6_250!)
+        # ArUco detector
         aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         detector = cv2.aruco.ArucoDetector(aruco_dict, cv2.aruco.DetectorParameters())
 
         results = {}
-        logging.info(f"🔍 Detecting ArUco ID0 in VIS images")
+        profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
+        rt_path = require_tool("RAWTHERAPEEPATH")
 
-        # Process VIS files in synchro range
-        for i in range(5, 16):
-            vis_file = aerial_photo / f"VIS_{i:04d}.dng"
-            if not vis_file.exists():
-                continue
+        # ========== Process VIS images ==========
+        logging.info(f"🔍 Detecting ArUco ID0 in VIS: {vis_range[0]:04d}-{vis_range[1]:04d}")
+        aerial_photo_vis = mission_path / "AerialPhotography" / "VIS"
 
+        for vis_num in range(vis_range[0], vis_range[1] + 1):
             try:
-                logging.info(f"[{i-4}/11] Processing {vis_file.name}...")
-
-                # Load DNG with Aruco_Detection.pp3 profile
-                jpeg_path = vis_file.parent / (vis_file.stem + "_aruco.jpg")
-
-                if not jpeg_path.exists():
-                    # Generate with RawTherapee + Aruco_Detection.pp3
-                    profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
-                    cmd = [
-                        require_tool("RAWTHERAPEEPATH"),
-                        "-t",  # Thumbnail
-                        "-o", str(jpeg_path),
-                        "-j95",  # JPEG quality
-                        "-p", str(profile),
-                        "-c", str(vis_file)
-                    ]
-                    logging.debug(f"  Generating ArUco JPEG...")
-                    subprocess.call(cmd, env=rawtherapee_environment(None))
-
-                # Load JPEG
-                img = imread(str(jpeg_path), cv2.IMREAD_COLOR)
-                if img is None:
-                    logging.error(f"  ❌ Cannot load JPEG: {jpeg_path.name}")
+                vis_file = aerial_photo_vis / f"VIS_{vis_num:04d}.dng"
+                if not vis_file.exists():
                     continue
 
-                # Detect ArUcos
+                # Create JPEG for detection
+                jpeg_path = vis_file.parent / f"VIS_{vis_num:04d}_aruco.jpg"
+                if not jpeg_path.exists():
+                    cmd = [rt_path, "-t", "-j95", "-o", str(jpeg_path), "-p", str(profile), "-c", str(vis_file)]
+                    subprocess.call(cmd, env=rawtherapee_environment(None),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                # Load and detect
+                img = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                if img is None:
+                    logging.debug(f"  Cannot read {vis_file.name}")
+                    continue
+
                 corners, ids, _ = detector.detectMarkers(img)
 
+                # Key with VIS prefix to avoid collisions
+                key = f"aruco_VIS_{vis_num:04d}"
+
                 if ids is None:
-                    logging.warning(f"  No markers detected")
-                    results[f"aruco_{i:04d}"] = {f"band_{b}": {"detected": False} for b in range(4)}
+                    results[key] = {f"band_{b}": {"detected": False} for b in range(4)}
                     continue
 
                 # Find ID0
@@ -935,31 +938,77 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
                     if mid == 0:
                         corners_arr = corner.reshape((4, 2))
                         center = np.mean(corners_arr, axis=0)
-                        detection = {
-                            "detected": True,
-                            "center": center.tolist(),
-                            "corners": corners_arr.tolist()
-                        }
-                        results[f"aruco_{i:04d}"] = {f"band_{b}": detection for b in range(4)}
-                        logging.info(f"  ✓ ID0 detected at ({center[0]:.0f}, {center[1]:.0f})")
+                        detection = {"detected": True, "center": center.tolist(), "corners": corners_arr.tolist()}
+                        results[key] = {f"band_{b}": detection for b in range(4)}
+                        logging.debug(f"  ✓ VIS_{vis_num:04d} ID0 at ({center[0]:.0f}, {center[1]:.0f})")
                         id0_found = True
                         break
 
                 if not id0_found:
-                    logging.warning(f"  ID0 not found (found: {ids.flatten().tolist()})")
-                    results[f"aruco_{i:04d}"] = {f"band_{b}": {"detected": False} for b in range(4)}
+                    results[key] = {f"band_{b}": {"detected": False} for b in range(4)}
 
             except Exception as e:
-                logging.error(f"  ❌ Error: {e}")
-                results[f"aruco_{i:04d}"] = {f"band_{b}": {"error": str(e)} for b in range(4)}
+                logging.debug(f"  Error VIS_{vis_num:04d}: {e}")
                 continue
 
-        logging.info(f"✓ Detection complete: {len(results)} images processed")
+        # ========== Process NIR images ==========
+        logging.info(f"🔍 Detecting ArUco ID0 in NIR: {nir_range[0]:04d}-{nir_range[1]:04d}")
+        aerial_photo_nir = mission_path / "AerialPhotography" / "NIR"
+
+        for nir_num in range(nir_range[0], nir_range[1] + 1):
+            try:
+                nir_file = aerial_photo_nir / f"NIR_{nir_num:04d}.dng"
+                if not nir_file.exists():
+                    continue
+
+                # Create JPEG for detection
+                jpeg_path = nir_file.parent / f"NIR_{nir_num:04d}_aruco.jpg"
+                if not jpeg_path.exists():
+                    cmd = [rt_path, "-t", "-j95", "-o", str(jpeg_path), "-p", str(profile), "-c", str(nir_file)]
+                    subprocess.call(cmd, env=rawtherapee_environment(None),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                # Load and detect
+                img = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                if img is None:
+                    logging.debug(f"  Cannot read {nir_file.name}")
+                    continue
+
+                corners, ids, _ = detector.detectMarkers(img)
+
+                # Key with NIR prefix to avoid collisions
+                key = f"aruco_NIR_{nir_num:04d}"
+
+                if ids is None:
+                    results[key] = {f"band_{b}": {"detected": False} for b in range(4)}
+                    continue
+
+                # Find ID0
+                id0_found = False
+                for corner, mid in zip(corners, ids.flatten()):
+                    if mid == 0:
+                        corners_arr = corner.reshape((4, 2))
+                        center = np.mean(corners_arr, axis=0)
+                        detection = {"detected": True, "center": center.tolist(), "corners": corners_arr.tolist()}
+                        results[key] = {f"band_{b}": detection for b in range(4)}
+                        logging.debug(f"  ✓ NIR_{nir_num:04d} ID0 at ({center[0]:.0f}, {center[1]:.0f})")
+                        id0_found = True
+                        break
+
+                if not id0_found:
+                    results[key] = {f"band_{b}": {"detected": False} for b in range(4)}
+
+            except Exception as e:
+                logging.debug(f"  Error NIR_{nir_num:04d}: {e}")
+                continue
+
+        logging.info(f"✓ Detection complete: {len(results)} images processed (VIS + NIR)")
         return results
 
     except Exception as e:
         logging.error(f"❌ Error detecting ArUco: {e}", exc_info=True)
         return {}
+
 
 
 def extract_aruco_square_values(band: np.ndarray, square_centers: np.ndarray) -> Optional[Dict]:
@@ -1160,6 +1209,7 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
 
     For each detected ArUco ID0, locates the 16 squares of the 4x4 checkerboard
     and extracts black/white pixel values from each band.
+    Handles both VIS (aruco_VIS_NNNN) and NIR (aruco_NIR_ZZZZ) keys.
 
     Parameters:
       mission_path: Path to mission
@@ -1167,7 +1217,7 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                        Must include "corners" for each detection
 
     Returns:
-      Dict mapping image_id → extraction results per band
+      Dict mapping key → extraction results per band
     """
     mission_path = Path(mission_path)
 
@@ -1176,12 +1226,24 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
 
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         results = {}
-        band_names = ["R", "G", "B", "NIR"]
 
         logging.info(f"Extracting ArUco checkerboard values from {len(aruco_detections)} images")
 
-        for image_id, detections in aruco_detections.items():
+        for key, detections in aruco_detections.items():
             try:
+                # Parse key: aruco_VIS_NNNN or aruco_NIR_ZZZZ
+                if key.startswith("aruco_VIS_"):
+                    is_vis = True
+                    num_str = key.replace("aruco_VIS_", "")
+                    bands_to_process = [(0, "R"), (1, "G"), (2, "B")]
+                elif key.startswith("aruco_NIR_"):
+                    is_vis = False
+                    num_str = key.replace("aruco_NIR_", "")
+                    bands_to_process = [(3, "NIR")]
+                else:
+                    logging.warning(f"Unknown key format: {key}")
+                    continue
+
                 # Find ArUco corners and center from detection
                 aruco_corners = None
                 aruco_center = None
@@ -1196,24 +1258,29 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                             break
 
                 if aruco_corners is None or aruco_center is None:
-                    logging.warning(f"{image_id}: No ArUco detected, skipping extraction")
-                    results[image_id] = {"error": "No ArUco reference"}
+                    logging.warning(f"{key}: No ArUco detected, skipping extraction")
+                    results[key] = {"error": "No ArUco reference"}
                     continue
 
                 # Locate the 16 checkerboard squares from ArUco corners
                 square_centers = locate_aruco_checkerboard_squares(aruco_corners)
                 if square_centers is None or len(square_centers) != 16:
-                    logging.error(f"{image_id}: Failed to locate 16 checkerboard squares")
-                    results[image_id] = {"error": "Failed to locate checkerboard"}
+                    logging.error(f"{key}: Failed to locate 16 checkerboard squares")
+                    results[key] = {"error": "Failed to locate checkerboard"}
                     continue
 
-                logging.debug(f"{image_id}: Located 16 checkerboard squares")
+                logging.debug(f"{key}: Located 16 checkerboard squares")
 
                 # Extract values per band
                 band_results = {}
-                for band_idx, band_name in enumerate(band_names):
-                    # Load single-band TIF
-                    band_tif_name = f"{image_id}_{band_name}.tif"
+                for band_idx, band_name in bands_to_process:
+                    if is_vis:
+                        # VIS files: aruco_NNNN_R.tif
+                        band_tif_name = f"aruco_{num_str}_{band_name}.tif"
+                    else:
+                        # NIR files: aruco_ZZZZ_NIR.tif
+                        band_tif_name = f"aruco_{num_str}_NIR.tif"
+
                     band_path = aruco_folder / band_tif_name
 
                     if not band_path.exists():
@@ -1234,11 +1301,11 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                     else:
                         band_results[f"band_{band_idx}"] = {"success": False, "error": "Extraction failed"}
 
-                results[image_id] = band_results
+                results[key] = band_results
 
             except Exception as e:
-                logging.warning(f"{image_id}: {e}")
-                results[image_id] = {"error": str(e)}
+                logging.warning(f"{key}: {e}")
+                results[key] = {"error": str(e)}
                 continue
 
         logging.info(f"Checkerboard extraction complete: {len(results)} images processed")
