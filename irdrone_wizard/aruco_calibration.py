@@ -553,10 +553,11 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
 
 def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> int:
     """
-    Save diagnostic images with detected ArUcos drawn.
+    Save diagnostic images with ArUco and checkerboard squares drawn.
 
-    For each per-band TIF, creates diagnostic images showing ArUco ID0 detection.
-    Draws red borders around detected regions.
+    For each per-band TIF, creates diagnostic images showing:
+    - ArUco marker detection (corners and center)
+    - 16 checkerboard squares with cross marks at centers
 
     Parameters:
       mission_path: Path to mission
@@ -568,14 +569,15 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
     try:
         from image_io import imread, imwrite
 
-        check_aruco_folder = mission_path / "Synchro" / "Check_ARUCO"
-        check_aruco_folder.mkdir(parents=True, exist_ok=True)
+        # Use radiometric_check folder for diagnostics
+        check_folder = mission_path / "Synchro" / "radiometric_check"
+        check_folder.mkdir(parents=True, exist_ok=True)
 
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         saved_count = 0
         band_names = ["R", "G", "B", "NIR"]
 
-        logging.info(f"Creating diagnostic images in {check_aruco_folder}")
+        logging.info(f"Creating diagnostic images in {check_folder}")
 
         for image_id, detections in aruco_detections.items():
             try:
@@ -603,32 +605,44 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                     # Convert to BGR for drawing
                     band_color = cv2.cvtColor(band_disp, cv2.COLOR_GRAY2BGR)
 
-                    # Draw ArUco if detected
+                    # Draw ArUco and checkerboard if detected
                     band_key = f"band_{band_idx}"
                     if band_key in detections and detections[band_key].get("detected"):
                         center = detections[band_key].get("center")
                         corners = detections[band_key].get("corners")
 
                         if center and corners:
-                            # Draw center with red circle
+                            # Draw ArUco corners and center
                             cx, cy = int(center[0]), int(center[1])
                             cv2.circle(band_color, (cx, cy), 10, (0, 0, 255), 3)
 
-                            # Draw corners with red polygon
                             corners_arr = np.array(corners, dtype=np.int32)
                             cv2.polylines(band_color, [corners_arr], True, (0, 0, 255), 3)
 
-                            # Draw small cross at center
+                            # Draw small cross at ArUco center
                             cv2.line(band_color, (cx - 20, cy), (cx + 20, cy), (0, 0, 255), 2)
                             cv2.line(band_color, (cx, cy - 20), (cx, cy + 20), (0, 0, 255), 2)
+
+                            # Locate and draw checkerboard squares
+                            square_centers = locate_aruco_checkerboard_squares(corners_arr.astype(np.float32))
+                            if square_centers is not None and len(square_centers) == 16:
+                                for sq_idx, (sq_x, sq_y) in enumerate(square_centers):
+                                    sq_x, sq_y = int(sq_x), int(sq_y)
+                                    # Draw small cyan cross at each square center
+                                    cv2.line(band_color, (sq_x - 5, sq_y), (sq_x + 5, sq_y), (255, 255, 0), 1)
+                                    cv2.line(band_color, (sq_x, sq_y - 5), (sq_x, sq_y + 5), (255, 255, 0), 1)
+                                    # Small circle at square center for visibility
+                                    cv2.circle(band_color, (sq_x, sq_y), 3, (255, 255, 0), 1)
+                            else:
+                                logging.warning(f"Could not locate checkerboard squares for {image_id}")
                     else:
                         # If not detected, draw text
                         cv2.putText(band_color, "NO DETECTION", (50, 50),
                                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
 
                     # Save diagnostic image
-                    output_name = f"VIS_{image_id.replace('aruco_', '')}_{band_name}_aruco.jpg"
-                    output_path = check_aruco_folder / output_name
+                    output_name = f"VIS_{image_id.replace('aruco_', '')}_{band_name}_radiometric.jpg"
+                    output_path = check_folder / output_name
 
                     if imwrite(str(output_path), band_color):
                         logging.debug(f"Saved: {output_name}")
@@ -640,7 +654,7 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                 logging.warning(f"Error creating diagnostic for {image_id}: {e}")
                 continue
 
-        logging.info(f"✓ Diagnostic images saved: {saved_count}")
+        logging.info(f"✓ Diagnostic images saved: {saved_count} in {check_folder}")
         return saved_count
 
     except Exception as e:
