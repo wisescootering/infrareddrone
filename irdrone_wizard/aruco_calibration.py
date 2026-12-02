@@ -54,42 +54,43 @@ def load_zhang_calibration(camera_name: str) -> Optional[Dict]:
 
 def locate_aruco_checkerboard_squares(corners: np.ndarray) -> np.ndarray:
     """
-    Locate centers of 16 squares in a 4x4 ArUco checkerboard pattern.
+    Locate centers of 16 central squares in a 6x6 ArUco 4x4_50 checkerboard.
 
-    Given 4 corner points of an ArUco marker, divides the rectangular region
-    into a 4x4 grid and returns the center point of each square.
+    An ArUco 4x4_50 marker has a 6x6 grid of squares:
+    - 1 pixel border all around (all black)
+    - 4x4 data squares in the center
+
+    Given 4 corner points of the ArUco marker, divides the rectangular region
+    into a 6x6 grid and returns the center points of the 16 central squares.
 
     Parameters:
       corners: 4x2 array of corner points [[x0,y0], [x1,y1], [x2,y2], [x3,y3]]
                in order: top-left, top-right, bottom-right, bottom-left (CV2 order)
 
     Returns:
-      16x2 array of square center points in grid order (top-left to bottom-right)
+      16x2 array of central square center points in grid order (top-left to bottom-right)
     """
     if corners.shape != (4, 2):
         logging.error(f"Expected 4x2 corners array, got {corners.shape}")
         return None
 
-    # Normalize corners order if needed
     corners = corners.reshape((4, 2)).astype(np.float32)
 
-    # Create a 4x4 grid of points by interpolating between corners
-    # Assuming corners are in CV2 order: top-left, top-right, bottom-right, bottom-left
     top_left = corners[0]
     top_right = corners[1]
     bottom_right = corners[2]
     bottom_left = corners[3]
 
-    # Create grid lines (5 lines each direction for 4x4 squares)
-    u_points = np.linspace(0, 1, 5)  # 5 points = 4 intervals
-    v_points = np.linspace(0, 1, 5)
+    # Create 6x6 grid (1 border + 4x4 data + 1 border)
+    # We need 7 points for 6 intervals
+    u_points = np.linspace(0, 1, 7)
+    v_points = np.linspace(0, 1, 7)
 
     squares_centers = []
 
-    # For each of the 4x4 squares
-    for i in range(4):
-        for j in range(4):
-            # Get corners of this square
+    # Extract only the central 4x4 squares (skip the border row/col at start and end)
+    for i in range(1, 5):  # rows 1-4 of the 6x6 grid
+        for j in range(1, 5):  # cols 1-4 of the 6x6 grid
             u0, u1 = u_points[j], u_points[j + 1]
             v0, v1 = v_points[i], v_points[i + 1]
 
