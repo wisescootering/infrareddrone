@@ -660,6 +660,24 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
 
                 if jpeg_path.exists():
                     logging.debug(f"    ✓ {jpeg_name}")
+
+                    # Create TIF stub from JPEG for diagnostic image creation
+                    # (not radiometrically perfect, just for visualization)
+                    from image_io import imread, imwrite
+                    jpeg_data = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                    if jpeg_data is not None:
+                        # Convert 8-bit to 16-bit for compatibility with save_aruco_diagnostic_images
+                        tif_data_16 = (jpeg_data.astype(np.uint16) * 257)
+
+                        # Save as stub TIFs for each band (VIS creates R, G, B)
+                        for band_idx, band_name in enumerate(["R", "G", "B"]):
+                            if band_idx < tif_data_16.shape[2]:
+                                band_data = tif_data_16[:, :, band_idx]
+                                band_tif_name = f"aruco_{vis_num:04d}_{band_name}.tif"
+                                band_tif_path = aruco_folder / band_tif_name
+                                if imwrite(str(band_tif_path), band_data):
+                                    logging.debug(f"      stub: {band_tif_name}")
+
                     created_vis += 1
                 else:
                     logging.error(f"    ❌ Failed to create JPEG (exit code {result})")
@@ -699,6 +717,21 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
 
                 if jpeg_path.exists():
                     logging.debug(f"    ✓ {jpeg_name}")
+
+                    # Create TIF stub from JPEG for diagnostic image creation
+                    from image_io import imread, imwrite
+                    jpeg_data = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                    if jpeg_data is not None:
+                        # Convert 8-bit to 16-bit for compatibility with save_aruco_diagnostic_images
+                        tif_data_16 = (jpeg_data.astype(np.uint16) * 257)
+
+                        # Save as stub TIF for NIR (blue channel only)
+                        blue_channel_16 = tif_data_16[:, :, 0]  # B is at index 0 in BGR
+                        nir_tif_name = f"aruco_{nir_num:04d}_NIR.tif"
+                        nir_tif_path = aruco_folder / nir_tif_name
+                        if imwrite(str(nir_tif_path), blue_channel_16):
+                            logging.debug(f"      stub: {nir_tif_name}")
+
                     created_nir += 1
                 else:
                     logging.error(f"    ❌ Failed to create JPEG (exit code {result})")
