@@ -662,37 +662,49 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
                 subprocess.call(cmd_jpeg, env=rawtherapee_environment(None),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                # Create TIF for radiometry (16-bit, linear)
-                tif_name = f"aruco_{vis_num:04d}_radiometric.tif"
-                tif_path = aruco_folder / tif_name
+                # Create JPEG for radiometry (will convert to TIF 16-bit)
+                # Use neutral profile for linear data
+                jpeg_name = f"aruco_{vis_num:04d}_radiometric.jpg"
+                jpeg_path = aruco_folder / jpeg_name
 
-                cmd_tif = [rt_path, "-o", str(tif_path)]
+                cmd_tif = [rt_path, "-j95", "-o", str(jpeg_path)]
                 if neutral_profile.exists():
                     cmd_tif.extend(["-p", str(neutral_profile)])
                 cmd_tif.extend(["-c", str(vis_path)])
 
-                logging.debug(f"    Creating TIF for radiometry...")
+                logging.debug(f"    Creating radiometric JPEG (8-bit)...")
                 subprocess.call(cmd_tif, env=rawtherapee_environment(None),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                # Verify TIF was created
-                if tif_path.exists():
-                    # Load TIF to extract bands and save separately
-                    tif_data = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
-                    if tif_data is not None and len(tif_data.shape) == 3 and tif_data.shape[2] >= 3:
-                        # TIF has RGB bands - extract and save separately
-                        for band_idx, band_name in enumerate(["R", "G", "B"]):
-                            if band_idx < tif_data.shape[2]:
-                                band_data = tif_data[:, :, band_idx]
-                                band_tif_name = f"aruco_{vis_num:04d}_{band_name}.tif"
-                                band_tif_path = aruco_folder / band_tif_name
-                                if imwrite(str(band_tif_path), band_data):
-                                    logging.debug(f"    ✓ {band_tif_name}")
-                        created_vis += 1
+                # Verify JPEG was created and convert to TIF 16-bit
+                if jpeg_path.exists():
+                    # Load 8-bit RGB JPEG and convert to 16-bit for radiometric TIF
+                    jpeg_data = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                    if jpeg_data is not None:
+                        # Convert 8-bit to 16-bit (multiply by 256 to scale)
+                        tif_data_16 = (jpeg_data.astype(np.uint16) * 257)  # 256*256/256 ≈ 257 for 8→16 bit
+
+                        # Save as 16-bit TIF with RGB bands
+                        tif_name = f"aruco_{vis_num:04d}_radiometric.tif"
+                        tif_path = aruco_folder / tif_name
+                        if imwrite(str(tif_path), tif_data_16):
+                            logging.debug(f"    ✓ Created TIF 16-bit from JPEG")
+
+                            # Extract R, G, B bands from 16-bit TIF
+                            for band_idx, band_name in enumerate(["R", "G", "B"]):
+                                if band_idx < tif_data_16.shape[2]:
+                                    band_data = tif_data_16[:, :, band_idx]
+                                    band_tif_name = f"aruco_{vis_num:04d}_{band_name}.tif"
+                                    band_tif_path = aruco_folder / band_tif_name
+                                    if imwrite(str(band_tif_path), band_data):
+                                        logging.debug(f"      ✓ {band_tif_name}")
+                            created_vis += 1
+                        else:
+                            logging.error(f"    ❌ Failed to write TIF")
                     else:
-                        logging.warning(f"    ⚠ TIF has unexpected format, skipping")
+                        logging.error(f"    ❌ Failed to read JPEG")
                 else:
-                    logging.error(f"    ❌ Failed to create TIF")
+                    logging.error(f"    ❌ Failed to create JPEG")
 
             except Exception as e:
                 logging.error(f"    ❌ Error: {e}")
@@ -726,38 +738,42 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
                 subprocess.call(cmd_jpeg, env=rawtherapee_environment(None),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                # Create TIF for radiometry (16-bit, linear)
-                tif_name = f"aruco_{nir_num:04d}_radiometric.tif"
-                tif_path = aruco_folder / tif_name
+                # Create JPEG for radiometry (will convert to TIF 16-bit)
+                jpeg_name = f"aruco_{nir_num:04d}_radiometric.jpg"
+                jpeg_path = aruco_folder / jpeg_name
 
-                cmd_tif = [rt_path, "-o", str(tif_path)]
+                cmd_tif = [rt_path, "-j95", "-o", str(jpeg_path)]
                 if neutral_profile.exists():
                     cmd_tif.extend(["-p", str(neutral_profile)])
                 cmd_tif.extend(["-c", str(nir_path)])
 
-                logging.debug(f"    Creating TIF for radiometry...")
+                logging.debug(f"    Creating radiometric JPEG (8-bit)...")
                 subprocess.call(cmd_tif, env=rawtherapee_environment(None),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                # Verify TIF was created and extract blue channel
-                if tif_path.exists():
-                    tif_data = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
-                    if tif_data is not None:
-                        # Extract blue channel (index 2 for BGR order from OpenCV)
-                        if len(tif_data.shape) == 3 and tif_data.shape[2] >= 3:
-                            blue_channel = tif_data[:, :, 0]  # B is at index 0 in BGR
-                        else:
-                            blue_channel = tif_data
+                # Verify JPEG was created and convert to TIF 16-bit
+                if jpeg_path.exists():
+                    # Load 8-bit RGB JPEG and extract blue channel for NIR
+                    jpeg_data = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                    if jpeg_data is not None:
+                        # Convert 8-bit to 16-bit and extract blue channel
+                        tif_data_16 = (jpeg_data.astype(np.uint16) * 257)  # 8→16 bit scaling
 
+                        # Extract blue channel (index 0 in BGR order)
+                        blue_channel_16 = tif_data_16[:, :, 0]
+
+                        # Save blue channel as 16-bit TIF
                         nir_tif_name = f"aruco_{nir_num:04d}_NIR.tif"
                         nir_tif_path = aruco_folder / nir_tif_name
-                        if imwrite(str(nir_tif_path), blue_channel):
-                            logging.debug(f"    ✓ {nir_tif_name} (blue channel)")
+                        if imwrite(str(nir_tif_path), blue_channel_16):
+                            logging.debug(f"    ✓ {nir_tif_name} (blue channel 16-bit)")
                             created_nir += 1
+                        else:
+                            logging.error(f"    ❌ Failed to write TIF")
                     else:
-                        logging.warning(f"    ⚠ Cannot read TIF")
+                        logging.error(f"    ❌ Failed to read JPEG")
                 else:
-                    logging.error(f"    ❌ Failed to create TIF")
+                    logging.error(f"    ❌ Failed to create JPEG")
 
             except Exception as e:
                 logging.error(f"    ❌ Error: {e}")
