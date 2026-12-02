@@ -75,6 +75,123 @@ def undistort_image(image: np.ndarray, zhang_calib: Dict) -> np.ndarray:
 
 def load_raw_dng(path: str) -> Optional[np.ndarray]:
     """
+    Load DNG file as linear uint16 using rawpy (with fallback).
+
+    Parameters:
+      path: Path to DNG file
+
+    Returns:
+      Raw data as uint16 (H x W single-band), or None if error
+    """
+    try:
+        import rawpy
+
+        with rawpy.imread(path) as raw:
+            # Get raw Bayer data as uint16
+            data = raw.raw_image_visible.copy().astype(np.uint16)
+
+            # Check if data is valid (not empty/zero)
+            if data is not None and data.size > 0 and data.max() > 0:
+                return data
+            else:
+                logging.debug(f"rawpy returned empty/zero data for {path}, trying fallback")
+
+    except ImportError:
+        logging.warning("rawpy not installed - trying fallback")
+    except Exception as e:
+        logging.debug(f"rawpy failed for {path}: {e}, trying fallback")
+
+    # Fallback: try cv2.imread with uint16 flag
+    try:
+        from image_io import imread
+
+        data = imread(path, cv2.IMREAD_UNCHANGED)
+        if data is not None and data.size > 0:
+            # Ensure uint16
+            if data.dtype == np.uint16:
+                return data
+            elif data.dtype != np.uint8:
+                return data.astype(np.uint16)
+            else:
+                # uint8 from opencv, upscale
+                return (data.astype(np.uint16) * 256)
+
+    except Exception as e:
+        logging.warning(f"Fallback imread also failed: {e}")
+
+    return None
+
+
+def diagnose_dng_reading(mission_path: Path) -> Dict[str, Dict]:
+    """
+    Diagnose DNG reading with rawpy for both VIS and NIR.
+
+    Tests rawpy on first image pair to verify data is loaded correctly.
+
+    Parameters:
+      mission_path: Path to mission
+
+    Returns:
+      Diagnostic results
+    """
+    results = {}
+
+    try:
+        # Get first VIS/NIR pair
+        synchro_pairs = identify_synchro_images(mission_path)
+        if not synchro_pairs:
+            logging.warning("No synchro pairs found")
+            return results
+
+        aerial_photo = mission_path / "AerialPhotography"
+
+        for vis_filename, nir_filename in list(synchro_pairs.items())[:1]:
+            logging.info(f"\nDiagnosing: {vis_filename} <-> {nir_filename}")
+
+            # Test VIS
+            vis_path = aerial_photo / "VIS" / vis_filename
+            logging.info(f"Testing VIS: {vis_path}")
+            vis_raw = load_raw_dng(str(vis_path))
+            if vis_raw is not None:
+                results["VIS"] = {
+                    "shape": vis_raw.shape,
+                    "dtype": str(vis_raw.dtype),
+                    "min": int(vis_raw.min()),
+                    "max": int(vis_raw.max()),
+                    "mean": float(vis_raw.mean()),
+                    "file_exists": True
+                }
+                logging.info(f"VIS OK: shape={vis_raw.shape}, dtype={vis_raw.dtype}, "
+                            f"min={vis_raw.min()}, max={vis_raw.max()}")
+            else:
+                results["VIS"] = {"error": "rawpy returned None"}
+                logging.warning("VIS: rawpy returned None")
+
+            # Test NIR
+            nir_path = aerial_photo / "NIR" / nir_filename
+            logging.info(f"Testing NIR: {nir_path}")
+            nir_raw = load_raw_dng(str(nir_path))
+            if nir_raw is not None:
+                results["NIR"] = {
+                    "shape": nir_raw.shape,
+                    "dtype": str(nir_raw.dtype),
+                    "min": int(nir_raw.min()),
+                    "max": int(nir_raw.max()),
+                    "mean": float(nir_raw.mean()),
+                    "file_exists": True
+                }
+                logging.info(f"NIR OK: shape={nir_raw.shape}, dtype={nir_raw.dtype}, "
+                            f"min={nir_raw.min()}, max={nir_raw.max()}")
+            else:
+                results["NIR"] = {"error": "rawpy returned None"}
+                logging.warning("NIR: rawpy returned None")
+
+        return results
+
+    except Exception as e:
+        logging.error(f"Diagnosis error: {e}")
+        return results
+    """
     Load DNG file as linear uint16 using rawpy.
 
     Parameters:
