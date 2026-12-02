@@ -87,77 +87,124 @@ def load_raw_dng(path: str) -> Optional[np.ndarray]:
     Returns:
       Raw data as uint16 (H x W single-band), or None if error
     """
+    path_obj = Path(path)
+    logging.debug(f"Loading DNG: {path_obj.name}")
+
+    # Strategy 1: Try rawpy
     try:
         import rawpy
 
+        logging.debug(f"  Attempting rawpy...")
         with rawpy.imread(path) as raw:
             data = raw.raw_image_visible.copy().astype(np.uint16)
 
             if data is not None and data.size > 0 and data.max() > 0:
-                logging.debug(f"✓ rawpy loaded: {Path(path).name}")
+                logging.debug(f"  ✓ rawpy OK: shape={data.shape}, min={data.min()}, max={data.max()}, mean={data.mean():.1f}")
                 return data
             else:
-                logging.debug(f"rawpy returned empty data, trying RawTherapee")
+                logging.debug(f"  rawpy returned invalid data: size={data.size if data is not None else 'None'}, max={data.max() if data is not None else 'N/A'}")
 
     except Exception as e:
-        logging.debug(f"rawpy failed: {e}")
+        logging.debug(f"  rawpy failed: {type(e).__name__}: {e}")
 
-    # Try RawTherapee CLI conversion (most reliable for SJCam)
+    # Strategy 2: Try RawTherapee CLI
     try:
         import subprocess
         import tempfile
+        import shutil
 
-        path_obj = Path(path)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            output_tif = Path(tmpdir) / f"{path_obj.stem}_linear.tif"
+        logging.debug(f"  Attempting RawTherapee CLI...")
 
-            # Use RawTherapee to convert DNG to linear TIF
-            rt_cmd = [
-                "rawtherapee",
-                "-c",  # CLI mode
-                str(path_obj),  # Input DNG
-                "-o", str(tmpdir),  # Output folder
-                "-tz",  # Use timezone from EXIF
-                "-p", str(Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "SJCAM_linear.pp3")
-                       if "NIR" in str(path) or "nir" in str(path)
-                       else str(Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "DJI_neutral_linear.pp3")
-            ]
+        # Check if rawtherapee exists
+        rt_path = shutil.which("rawtherapee")
+        if not rt_path:
+            logging.debug(f"  RawTherapee not found in PATH")
+        else:
+            logging.debug(f"  Found RawTherapee at: {rt_path}")
 
-            logging.debug(f"Running: {' '.join(rt_cmd)}")
-            result = subprocess.run(rt_cmd, capture_output=True, timeout=30)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmpdir_path = Path(tmpdir)
 
-            if result.returncode == 0:
-                # Find the generated TIF
-                tif_files = list(Path(tmpdir).glob("*.tif"))
-                if tif_files:
-                    tif_path = tif_files[0]
-                    from image_io import imread
-                    data = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
-                    if data is not None and data.size > 0:
-                        logging.debug(f"✓ RawTherapee loaded: {Path(path).name}")
-                        return data
+                # Determine profile based on image type
+                if "NIR" in str(path) or "nir" in str(path):
+                    profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "SJCAM_linear.pp3"
+                else:
+                    profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "DJI_neutral_linear.pp3"
+
+                logging.debug(f"  Using profile: {profile.name} (exists={profile.exists()})")
+
+                rt_cmd = [
+                    rt_path,
+                    "-c", str(path_obj),
+                    "-o", str(tmpdir_path),
+                    "-p", str(profile) if profile.exists() else ""
+                ]
+
+                # Remove empty strings from command
+                rt_cmd = [x for x in rt_cmd if x]
+
+                logging.debug(f"  Running: {' '.join(rt_cmd)}")
+
+                result = subprocess.run(rt_cmd, capture_output=True, timeout=60, text=True)
+
+                logging.debug(f"  RawTherapee return code: {result.returncode}")
+                if result.stdout:
+                    logging.debug(f"  RawTherapee stdout: {result.stdout[:200]}")
+                if result.stderr:
+                    logging.debug(f"  RawTherapee stderr: {result.stderr[:200]}")
+
+                if result.returncode == 0:
+                    # Find the generated TIF
+                    tif_files = list(tmpdir_path.glob("*.tif"))
+                    logging.debug(f"  Generated files: {[f.name for f in tmpdir_path.iterdir()]}")
+                    logging.debug(f"  TIF files found: {len(tif_files)}")
+
+                    if tif_files:
+                        tif_path = tif_files[0]
+                        logging.debug(f"  Loading TIF: {tif_path.name}")
+
+                        from image_io import imread
+                        data = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+
+                        if data is not None and data.size > 0:
+                            logging.debug(f"  ✓ RawTherapee OK: shape={data.shape}, dtype={data.dtype}, min={data.min()}, max={data.max()}, mean={data.mean():.1f}")
+                            return data
+                        else:
+                            logging.debug(f"  TIF read failed: data={'None' if data is None else f'size={data.size}, max={data.max()}'}")
+                    else:
+                        logging.debug(f"  No TIF files generated by RawTherapee")
+                else:
+                    logging.debug(f"  RawTherapee failed with return code {result.returncode}")
 
     except Exception as e:
-        logging.debug(f"RawTherapee failed: {e}")
+        logging.debug(f"  RawTherapee failed: {type(e).__name__}: {e}")
 
-    # Fallback: try cv2.imread
+    # Strategy 3: Try cv2.imread fallback
     try:
+        logging.debug(f"  Attempting cv2.imread fallback...")
         from image_io import imread
 
         data = imread(path, cv2.IMREAD_UNCHANGED)
+
         if data is not None and data.size > 0:
             if data.dtype == np.uint16:
-                logging.debug(f"✓ cv2.imread loaded: {Path(path).name}")
+                logging.debug(f"  ✓ cv2 OK (uint16): shape={data.shape}, min={data.min()}, max={data.max()}, mean={data.mean():.1f}")
                 return data
-            elif data.dtype != np.uint8:
-                return data.astype(np.uint16)
+            elif data.dtype == np.uint8:
+                logging.debug(f"  cv2 loaded uint8, upscaling to uint16")
+                scaled = (data.astype(np.uint16) * 256)
+                logging.debug(f"  ✓ cv2 OK (uint8→uint16): shape={scaled.shape}, min={scaled.min()}, max={scaled.max()}")
+                return scaled
             else:
-                return (data.astype(np.uint16) * 256)
+                logging.debug(f"  cv2 loaded unknown dtype: {data.dtype}, converting to uint16")
+                return data.astype(np.uint16)
+        else:
+            logging.debug(f"  cv2 returned invalid data: data={'None' if data is None else f'size={data.size}'}")
 
     except Exception as e:
-        logging.debug(f"cv2.imread also failed: {e}")
+        logging.debug(f"  cv2.imread failed: {type(e).__name__}: {e}")
 
-    logging.warning(f"❌ Cannot load {Path(path).name} with any method")
+    logging.error(f"❌ FAILED to load {path_obj.name} with ANY method")
     return None
 
 
