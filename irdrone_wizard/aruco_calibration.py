@@ -673,7 +673,7 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
                         for band_idx, band_name in enumerate(["R", "G", "B"]):
                             if band_idx < tif_data_16.shape[2]:
                                 band_data = tif_data_16[:, :, band_idx]
-                                band_tif_name = f"aruco_{vis_num:04d}_{band_name}.tif"
+                                band_tif_name = f"aruco_VIS_{vis_num:04d}_{band_name}.tif"
                                 band_tif_path = aruco_folder / band_tif_name
                                 if imwrite(str(band_tif_path), band_data):
                                     logging.debug(f"      stub: {band_tif_name}")
@@ -727,7 +727,7 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
 
                         # Save as stub TIF for NIR (blue channel only)
                         blue_channel_16 = tif_data_16[:, :, 0]  # B is at index 0 in BGR
-                        nir_tif_name = f"aruco_{nir_num:04d}_NIR.tif"
+                        nir_tif_name = f"aruco_NIR_{nir_num:04d}_NIR.tif"
                         nir_tif_path = aruco_folder / nir_tif_name
                         if imwrite(str(nir_tif_path), blue_channel_16):
                             logging.debug(f"      stub: {nir_tif_name}")
@@ -790,11 +790,11 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                 # For each band, load per-band TIF and draw detection
                 for band_idx, band_name in bands_to_process:
                     if is_vis:
-                        # VIS files: aruco_NNNN_R.tif
-                        band_tif_name = f"aruco_{num_str}_{band_name}.tif"
+                        # VIS files: aruco_VIS_NNNN_R.tif
+                        band_tif_name = f"aruco_VIS_{num_str}_{band_name}.tif"
                     else:
-                        # NIR files: aruco_ZZZZ_NIR.tif
-                        band_tif_name = f"aruco_{num_str}_NIR.tif"
+                        # NIR files: aruco_NIR_ZZZZ_NIR.tif
+                        band_tif_name = f"aruco_NIR_{num_str}_NIR.tif"
 
                     band_path = aruco_folder / band_tif_name
 
@@ -1275,11 +1275,11 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                 band_results = {}
                 for band_idx, band_name in bands_to_process:
                     if is_vis:
-                        # VIS files: aruco_NNNN_R.tif
-                        band_tif_name = f"aruco_{num_str}_{band_name}.tif"
+                        # VIS files: aruco_VIS_NNNN_R.tif
+                        band_tif_name = f"aruco_VIS_{num_str}_{band_name}.tif"
                     else:
-                        # NIR files: aruco_ZZZZ_NIR.tif
-                        band_tif_name = f"aruco_{num_str}_NIR.tif"
+                        # NIR files: aruco_NIR_ZZZZ_NIR.tif
+                        band_tif_name = f"aruco_NIR_{num_str}_NIR.tif"
 
                     band_path = aruco_folder / band_tif_name
 
