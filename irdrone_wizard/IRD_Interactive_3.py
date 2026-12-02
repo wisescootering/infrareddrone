@@ -1048,14 +1048,21 @@ class DialogSynchroAruco(QDialog):
         try:
             from aruco_calibration import run_phase_3_3_pipeline
 
+            # Reset progress bar for Phase 3.3 (radiometric calibration)
+            self.progress_bar.setRange(0, 0)  # Indeterminate mode (spinner)
+            self.progress_label.setText("Phase 3.3: Radiometric calibration in progress...")
+
             def phase33_progress(message: str, percent=None):
                 """Callback to display Phase 3.3 progress."""
                 self._log(message)
-                if percent is not None:
-                    self.progress_bar.setValue(percent)
-                    self.progress_label.setText(f"Phase 3.3: {percent}%")
+                # Note: percent values are ignored for indeterminate progress bar
 
             pipeline_result = run_phase_3_3_pipeline(Path(self.folderMissionPath), phase33_progress)
+
+            # Return to determinate mode after Phase 3.3
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(100)
+
             if pipeline_result:
                 created = pipeline_result.get("created_quadruplets", 0)
                 self._log(f"✓ Phase 3.3: Pipeline complete - {created} quadruplets processed")
@@ -1066,10 +1073,12 @@ class DialogSynchroAruco(QDialog):
             self._log(f"❌ Phase 3.3: Pipeline failed: {e}")
             import traceback
             self._log(traceback.format_exc())
+            # Return to determinate mode on error
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(100)
 
         self.timeshift_plot_label.setText("Image pairing completed.")
         self.progress_label.setText("Image pairing completed.")
-        self.progress_bar.setValue(100)
         self.stages.set(2, Look.STAGE_DONE, f"{len(pairing_result.get('shoot_points', []))} pairs")
         if self.auto_run:
             self._paired_ready()
