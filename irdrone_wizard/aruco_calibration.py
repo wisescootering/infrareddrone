@@ -755,8 +755,11 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
     """
     Save diagnostic images with ArUco and checkerboard squares drawn.
 
-    For each per-band TIF (R/G/B for VIS, NIR for NIR), creates diagnostic images.
-    Handles both VIS (aruco_VIS_NNNN) and NIR (aruco_NIR_ZZZZ) keys.
+    For VIS: One diagnostic per image (use band 0 / R since geometry is identical for R/G/B).
+    For NIR: One diagnostic per image.
+
+    TIF files are stored per-band (R, G, B for VIS; NIR for NIR) but detection
+    is shared (same geometry for all bands of same spectral type).
     """
     try:
         from image_io import imread, imwrite
@@ -775,86 +778,82 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                 if key.startswith("aruco_VIS_"):
                     is_vis = True
                     num_str = key.replace("aruco_VIS_", "")
-                    bands_to_process = [(0, "R"), (1, "G"), (2, "B")]
+                    # For VIS: load R (band 0) for visualization - geometry identical to G and B
+                    band_tif_name = f"aruco_{num_str}_R.tif"
+                    band_name = "R"
+                    band_idx = 0
                 elif key.startswith("aruco_NIR_"):
                     is_vis = False
                     num_str = key.replace("aruco_NIR_", "")
-                    bands_to_process = [(3, "NIR")]
+                    band_tif_name = f"aruco_{num_str}_NIR.tif"
+                    band_name = "NIR"
+                    band_idx = 3
                 else:
                     logging.warning(f"Unknown key format: {key}")
                     continue
 
-                # For each band, load per-band TIF and draw detection
-                for band_idx, band_name in bands_to_process:
-                    if is_vis:
-                        # VIS files: aruco_NNNN_R.tif
-                        band_tif_name = f"aruco_{num_str}_{band_name}.tif"
-                    else:
-                        # NIR files: aruco_NNNN_NIR.tif
-                        band_tif_name = f"aruco_{num_str}_NIR.tif"
+                band_path = aruco_folder / band_tif_name
 
-                    band_path = aruco_folder / band_tif_name
+                if not band_path.exists():
+                    logging.debug(f"Cannot find {band_tif_name}")
+                    continue
 
-                    if not band_path.exists():
-                        logging.debug(f"Cannot find {band_tif_name}")
-                        continue
+                band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
+                if band is None:
+                    logging.warning(f"Cannot read {band_tif_name}")
+                    continue
 
-                    band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
-                    if band is None:
-                        logging.warning(f"Cannot read {band_tif_name}")
-                        continue
+                # Normalize to uint8 for display
+                if band.dtype == np.uint16:
+                    band_disp = (band.astype(np.float32) / 256).astype(np.uint8)
+                else:
+                    band_disp = band.astype(np.uint8)
 
-                    # Normalize to uint8 for display
-                    if band.dtype == np.uint16:
-                        band_disp = (band.astype(np.float32) / 256).astype(np.uint8)
-                    else:
-                        band_disp = band.astype(np.uint8)
+                # Convert to BGR for drawing
+                band_color = cv2.cvtColor(band_disp, cv2.COLOR_GRAY2BGR)
 
-                    # Convert to BGR for drawing
-                    band_color = cv2.cvtColor(band_disp, cv2.COLOR_GRAY2BGR)
+                # Draw ArUco and checkerboard if detected
+                band_key = f"band_{band_idx}"
+                if band_key in detections and detections[band_key].get("detected"):
+                    center = detections[band_key].get("center")
+                    corners = detections[band_key].get("corners")
 
-                    # Draw ArUco and checkerboard if detected
-                    band_key = f"band_{band_idx}"
-                    if band_key in detections and detections[band_key].get("detected"):
-                        center = detections[band_key].get("center")
-                        corners = detections[band_key].get("corners")
+                    if center and corners:
+                        # Draw ArUco corners and center
+                        cx, cy = int(center[0]), int(center[1])
+                        cv2.circle(band_color, (cx, cy), 10, (0, 0, 255), 3)
 
-                        if center and corners:
-                            # Draw ArUco corners and center
-                            cx, cy = int(center[0]), int(center[1])
-                            cv2.circle(band_color, (cx, cy), 10, (0, 0, 255), 3)
+                        corners_arr = np.array(corners, dtype=np.int32)
+                        cv2.polylines(band_color, [corners_arr], True, (0, 0, 255), 3)
 
-                            corners_arr = np.array(corners, dtype=np.int32)
-                            cv2.polylines(band_color, [corners_arr], True, (0, 0, 255), 3)
+                        # Draw small cross at ArUco center
+                        cv2.line(band_color, (cx - 20, cy), (cx + 20, cy), (0, 0, 255), 2)
+                        cv2.line(band_color, (cx, cy - 20), (cx, cy + 20), (0, 0, 255), 2)
 
-                            # Draw small cross at ArUco center
-                            cv2.line(band_color, (cx - 20, cy), (cx + 20, cy), (0, 0, 255), 2)
-                            cv2.line(band_color, (cx, cy - 20), (cx, cy + 20), (0, 0, 255), 2)
+                        # Locate and draw checkerboard squares
+                        square_centers = locate_aruco_checkerboard_squares(corners_arr.astype(np.float32))
+                        if square_centers is not None and len(square_centers) == 16:
+                            for sq_idx, (sq_x, sq_y) in enumerate(square_centers):
+                                sq_x, sq_y = int(sq_x), int(sq_y)
+                                cv2.line(band_color, (sq_x - 5, sq_y), (sq_x + 5, sq_y), (255, 255, 0), 1)
+                                cv2.line(band_color, (sq_x, sq_y - 5), (sq_x, sq_y + 5), (255, 255, 0), 1)
+                                cv2.circle(band_color, (sq_x, sq_y), 3, (255, 255, 0), 1)
+                        else:
+                            logging.warning(f"Could not locate checkerboard squares for {key}")
+                else:
+                    cv2.putText(band_color, "NO DETECTION", (50, 50),
+                               cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
 
-                            # Locate and draw checkerboard squares
-                            square_centers = locate_aruco_checkerboard_squares(corners_arr.astype(np.float32))
-                            if square_centers is not None and len(square_centers) == 16:
-                                for sq_idx, (sq_x, sq_y) in enumerate(square_centers):
-                                    sq_x, sq_y = int(sq_x), int(sq_y)
-                                    cv2.line(band_color, (sq_x - 5, sq_y), (sq_x + 5, sq_y), (255, 255, 0), 1)
-                                    cv2.line(band_color, (sq_x, sq_y - 5), (sq_x, sq_y + 5), (255, 255, 0), 1)
-                                    cv2.circle(band_color, (sq_x, sq_y), 3, (255, 255, 0), 1)
-                            else:
-                                logging.warning(f"Could not locate checkerboard squares for {key}")
-                    else:
-                        cv2.putText(band_color, "NO DETECTION", (50, 50),
-                                   cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                # Save ONE diagnostic image per image (not per-band)
+                modality = "VIS" if is_vis else "NIR"
+                output_name = f"{modality}_{num_str}_radiometric.jpg"
+                output_path = check_folder / output_name
 
-                    # Save diagnostic image
-                    modality = "VIS" if is_vis else "NIR"
-                    output_name = f"{modality}_{num_str}_{band_name}_radiometric.jpg"
-                    output_path = check_folder / output_name
-
-                    if imwrite(str(output_path), band_color):
-                        logging.debug(f"Saved: {output_name}")
-                        saved_count += 1
-                    else:
-                        logging.warning(f"Failed to save: {output_path}")
+                if imwrite(str(output_path), band_color):
+                    logging.debug(f"Saved: {output_name}")
+                    saved_count += 1
+                else:
+                    logging.warning(f"Failed to save: {output_path}")
 
             except Exception as e:
                 logging.warning(f"Error creating diagnostic for {key}: {e}")
