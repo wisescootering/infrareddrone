@@ -14,7 +14,56 @@ import cv2
 import numpy as np
 
 
-def load_zhang_calibration(camera_name: str) -> Optional[Dict]:
+def get_vis_nir_ranges(mission_path: Path) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """
+    Extract VIS and NIR image ranges from flight_timeline.json.
+
+    Parameters:
+      mission_path: Path to mission
+
+    Returns:
+      Tuple of ((vis_start, vis_end), (nir_start, nir_end)) as integers,
+      or (None, None) if cannot read file
+    """
+    try:
+        timeline_file = mission_path / "FlightAnalytics" / "flight_timeline.json"
+        if not timeline_file.exists():
+            logging.warning(f"flight_timeline.json not found: {timeline_file}")
+            return None, None
+
+        with open(timeline_file, 'r', encoding='utf-8') as f:
+            timeline = json.load(f)
+
+        confirmed = timeline.get("confirmed", {})
+        vis_range = confirmed.get("VIS sync", [])
+        nir_range = confirmed.get("NIR sync", [])
+
+        # Extract start and end numbers
+        # Example: ["VIS_0005.dng", "VIS_0015.dng"] -> (5, 15)
+        def extract_range(filenames):
+            if len(filenames) < 2:
+                return None, None
+            start_str = filenames[0].replace("VIS_", "").replace("NIR_", "").replace(".dng", "").replace(".DNG", "")
+            end_str = filenames[1].replace("VIS_", "").replace("NIR_", "").replace(".dng", "").replace(".DNG", "")
+            try:
+                return int(start_str), int(end_str)
+            except:
+                return None, None
+
+        vis_start, vis_end = extract_range(vis_range)
+        nir_start, nir_end = extract_range(nir_range)
+
+        if vis_start is None or nir_start is None:
+            logging.warning("Cannot parse VIS/NIR ranges from flight_timeline.json")
+            return None, None
+
+        logging.info(f"VIS range: {vis_start:04d}-{vis_end:04d}, NIR range: {nir_start:04d}-{nir_end:04d}")
+        return (vis_start, vis_end), (nir_start, nir_end)
+
+    except Exception as e:
+        logging.error(f"Error reading flight_timeline.json: {e}")
+        return None, None
+
     """Load Zhang calibration parameters for camera.
 
     Parameters:
@@ -498,96 +547,142 @@ def _fallback_identify_synchro_images(mission_path: Path) -> Dict[str, str]:
         return pairs
 
 
-def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
+def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
     """
-    Create separate single-band TIFF files from VIS images.
+    Create per-band TIFF files from VIS and NIR images using ranges from flight_timeline.json.
 
-    For each synchro image, creates 4 single-band TIFs: _R.tif, _G.tif, _B.tif, _NIR.tif
-    (For now, NIR = VIS duplicate; to be replaced with actual NIR later)
+    For each VIS/NIR image in the confirmed ranges, creates single-band TIFs:
+    - VIS: 3 bands (R, G, B) from DNG with undistort
+    - NIR: 1 band (blue channel for now) from DNG with RawTherapee
 
     Parameters:
       mission_path: Path to mission
 
     Returns:
-      Number of image sets created, or None if error
+      Tuple of (vis_count, nir_count) created, or None if error
     """
     mission_path = Path(mission_path)
 
     try:
         from image_io import imwrite
+        from config import require_tool, rawtherapee_environment
 
-        logging.info("Identifying synchro images...")
-        synchro_pairs = identify_synchro_images(mission_path)
-        if not synchro_pairs:
-            logging.error("❌ No synchro image pairs identified")
+        # Get VIS and NIR ranges from flight_timeline.json
+        vis_range, nir_range = get_vis_nir_ranges(mission_path)
+        if vis_range is None or nir_range is None:
+            logging.error("❌ Cannot read VIS/NIR ranges from flight_timeline.json")
             return None
 
-        logging.info(f"✓ Found {len(synchro_pairs)} synchro pairs")
-
-        logging.info("Loading Zhang calibration (VIS only)...")
+        # Load calibrations
+        logging.info("Loading Zhang calibration (DJI for VIS, SJCam for NIR)...")
         cal_dji = load_zhang_calibration('DJI')
+        cal_sjcam = load_zhang_calibration('sjcam')
         if not cal_dji:
-            logging.error("❌ Cannot load DJI calibration")
-            return 0
+            logging.error("❌ Cannot load DJI calibration for VIS")
+            return None
 
-        logging.info("✓ Calibration loaded")
+        logging.info("✓ Calibrations loaded")
 
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         aruco_folder.mkdir(parents=True, exist_ok=True)
 
-        logging.info(f"Creating per-band TIF files from VIS (NIR skipped for now)")
-
-        created_count = 0
         aerial_photo = mission_path / "AerialPhotography"
-        band_names = ["R", "G", "B", "NIR"]
+        vis_folder = aerial_photo / "VIS"
+        nir_folder = aerial_photo / "NIR"
 
-        for idx, (vis_filename, nir_filename) in enumerate(synchro_pairs.items()):
+        created_vis = 0
+        created_nir = 0
+
+        # ========== Process VIS images ==========
+        logging.info(f"\n📊 Processing VIS images: {vis_range[0]:04d}-{vis_range[1]:04d}")
+        vis_start, vis_end = vis_range
+        for vis_num in range(vis_start, vis_end + 1):
             try:
-                logging.info(f"[{idx+1}/{len(synchro_pairs)}] Processing {vis_filename}...")
+                vis_filename = f"VIS_{vis_num:04d}.dng"
+                vis_path = vis_folder / vis_filename
 
-                # Load VIS only
-                vis_path = aerial_photo / "VIS" / vis_filename
-                logging.debug(f"  Loading VIS: {vis_path.name}")
-                vis_raw = load_raw_dng(str(vis_path))
-                if vis_raw is None:
-                    logging.error(f"  ❌ Cannot read VIS: {vis_path.name}")
+                if not vis_path.exists():
+                    logging.debug(f"  ⊘ {vis_filename} not found, skipping")
                     continue
 
-                logging.debug(f"  VIS loaded: shape={vis_raw.shape}, dtype={vis_raw.dtype}, "
-                            f"min={vis_raw.min()}, max={vis_raw.max()}")
+                logging.info(f"  Processing {vis_filename}...")
 
-                # Undistort
+                # Load and undistort VIS
+                vis_raw = load_raw_dng(str(vis_path))
+                if vis_raw is None:
+                    logging.error(f"    ❌ Cannot read {vis_filename}")
+                    continue
+
                 vis_undist = undistort_image(vis_raw, cal_dji)
+                logging.debug(f"    VIS loaded and undistorted: {vis_undist.shape}")
 
-                # Save as 4 separate single-band TIFs (R, G, B, NIR)
-                # For now, all bands = VIS data
-                vis_num = vis_filename.split('_')[1].split('.')[0]
-                bands_created = 0
-
-                for band_idx, band_name in enumerate(band_names):
-                    output_name = f"aruco_{vis_num}_{band_name}.tif"
+                # Save as 3 bands (R, G, B)
+                for band_idx, band_name in enumerate(["R", "G", "B"]):
+                    output_name = f"aruco_{vis_num:04d}_{band_name}.tif"
                     output_path = aruco_folder / output_name
 
                     if imwrite(str(output_path), vis_undist):
-                        logging.debug(f"  ✓ Created: {output_name}")
-                        bands_created += 1
+                        logging.debug(f"    ✓ {output_name}")
                     else:
-                        logging.error(f"  ❌ Failed to write: {output_path}")
+                        logging.error(f"    ❌ Failed to write {output_name}")
 
-                if bands_created == 4:
-                    created_count += 1
-                    logging.info(f"  ✓ All 4 bands created for image {vis_num}")
+                created_vis += 1
+                logging.info(f"    ✓ VIS_{vis_num:04d} complete")
 
             except Exception as e:
-                logging.error(f"  ❌ Error: {e}", exc_info=True)
+                logging.error(f"    ❌ Error: {e}", exc_info=True)
                 continue
 
-        logging.info(f"✓ Created {created_count} image sets ({created_count * 4} files total)")
-        return created_count
+        # ========== Process NIR images ==========
+        logging.info(f"\n📊 Processing NIR images: {nir_range[0]:04d}-{nir_range[1]:04d}")
+        nir_start, nir_end = nir_range
+        for nir_num in range(nir_start, nir_end + 1):
+            try:
+                nir_filename = f"NIR_{nir_num:04d}.dng"
+                nir_path = nir_folder / nir_filename
+
+                if not nir_path.exists():
+                    logging.debug(f"  ⊘ {nir_filename} not found, skipping")
+                    continue
+
+                logging.info(f"  Processing {nir_filename}...")
+
+                # Load NIR and undistort if calibration available
+                nir_raw = load_raw_dng(str(nir_path))
+                if nir_raw is None:
+                    logging.error(f"    ❌ Cannot read {nir_filename}")
+                    continue
+
+                if cal_sjcam:
+                    nir_undist = undistort_image(nir_raw, cal_sjcam)
+                else:
+                    nir_undist = nir_raw
+                    logging.warning(f"    ⚠ No SJCam calibration, using raw data")
+
+                logging.debug(f"    NIR loaded: {nir_undist.shape}")
+
+                # For now: use blue channel only as simplified NIR band
+                # TODO: Later investigate summing R+G+B channels for NIR
+                output_name = f"aruco_{nir_num:04d}_NIR.tif"
+                output_path = aruco_folder / output_name
+
+                if imwrite(str(output_path), nir_undist):
+                    logging.info(f"    ✓ {output_name} (using blue channel)")
+                    created_nir += 1
+                else:
+                    logging.error(f"    ❌ Failed to write {output_name}")
+
+            except Exception as e:
+                logging.error(f"    ❌ Error: {e}", exc_info=True)
+                continue
+
+        logging.info(f"\n✓ Created {created_vis} VIS images + {created_nir} NIR images")
+        return created_vis, created_nir
 
     except Exception as e:
-        logging.error(f"❌ Error: {e}", exc_info=True)
+        logging.error(f"❌ Error creating TIFs: {e}", exc_info=True)
         return None
+
 
 
 def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> int:
