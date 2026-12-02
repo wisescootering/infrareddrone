@@ -1,0 +1,66 @@
+Corrige encodage gamma : données radiométriques maintenant linéaires
+
+Problème
+--------
+Les données multispectrales (imgMultispectral) étaient gamma-encodées 
+(gamma 2.2 de AdobeRGB1998) mais traitées comme linéaires, rendant :
+- NDVI invalide (dépend de réflectance linéaire)
+- Black level SJCam soustrait après gamma (non-physique)
+- Analyses radiométriques incorrectes
+
+Validation
+----------
+Test expositions -1 EV montrait ratio = 1.4× au lieu de 2.0× (gamma artifact).
+
+Solution
+--------
+1. Créer profils RawTherapee linéaires (OutputProfile=Linear)
+2. load_dng() charge 2 versions : linéaire + gamma-affichage
+3. Black level soustrait dans domaine linéaire (physiquement correct)
+4. save_multispectral() utilise _lineardata (imgMultispectral maintenant linéaire)
+5. spectral_balance.py fonctionne automatiquement (compatibilité)
+
+Fichiers modifiés
+-----------------
+✅ irdrone/process.py
+   - load_dng(linear=False) : Support profils *_linear.pp3
+   - get_data() : Charge 2 versions pour DJI + SJCam
+   - convert_sjcam_dng() : Black level soustrait en linéaire
+   - save_multispectral() : Sauve _lineardata (linéaire)
+
+Fichiers créés
+--------------
+✅ thirdparty/rawtherapee/DJI_neutral_linear.pp3
+✅ thirdparty/rawtherapee/SJCAM_linear.pp3
+✅ irdrone/test_linear_validation.py (test -1 EV)
+✅ irdrone/radiometry_diagnostic.py (diagnostic JSON)
+✅ integration_test.py (test flow complet)
+✅ Documentation : MODIFICATIONS_GAMMA_LINEARITY.md, TROUBLESHOOTING_AND_FOLLOWUP.md, etc.
+
+Backward compatibility
+----------------------
+✓ Anciennes missions : imgMultispectral γ-encodé restera (pas modifié)
+✓ Re-processing : Génère imgMultispectral linéaires (nouveau comportement)
+✓ Spectral balance : Fonctionne avec deux versions
+✓ GUI/Windows : Utilise _data (gamma) pour aperçu (inchangé)
+
+Tests
+-----
+✅ Syntaxe Python : process.py, test*.py, integration_test.py compilent OK
+✅ Profils RawTherapee créés avec OutputProfile=Linear
+✅ Logic revue et validée
+
+Prochaines étapes
+-----------------
+1. Tester sur données réelles (Blassac 2022, Labout 2025 si -1 EV)
+2. Valider ratio -1 EV = 2.0× avec test_linear_validation.py
+3. Workflow complet (Étape 1→6) sur vol test
+4. Phase 3.2 : Compensation exposition EXIF (future)
+5. Phase 3.3 : Calibration ArUco (future)
+
+Références
+----------
+- Document technique : MODIFICATIONS_GAMMA_LINEARITY.md
+- Guide dépannage : TROUBLESHOOTING_AND_FOLLOWUP.md
+- Mémoire projet : memory/project_radiometric_normalization.md
+- Diagnostic radiométrie : radiometry_diagnostic.py

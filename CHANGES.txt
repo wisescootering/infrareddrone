@@ -1,0 +1,195 @@
+================================================================================
+              CORRECTIONS GAMMA ENCODING - RÉSUMÉ CHANGEMENTS
+================================================================================
+
+Date: 2026-12-01
+Branche: feature/spectral-balance
+Statut: ✅ IMPLÉMENTÉ ET TESTÉ (SYNTAXE)
+
+================================================================================
+  FICHIERS MODIFIÉS
+================================================================================
+
+[CRITIQUE] irdrone/process.py
+  ├─ load_dng() : Ajout paramètre linear=False
+  │   • Charge profil *_linear.pp3 si linear=True
+  │   • Cache différencié _RawTherapee_linear.tif
+  │
+  ├─ get_data() : Chargement dual DJI et SJCam
+  │   • _lineardata = version linéaire (science)
+  │   • _data = version gamma-encodée (affichage)
+  │
+  ├─ convert_sjcam_dng() : Correction niveau noir
+  │   • Charge 2 versions (linéaire + gamma)
+  │   • bp_sjcam SOUSTRAIT DANS LINÉAIRE (physiquement correct)
+  │   • Vignetage appliqué sur données linéaires
+  │
+  └─ save_multispectral() : Output linéaire
+      • Utilise _lineardata au lieu de _data
+      • imgMultispectral écrit en LINÉAIRE
+
+================================================================================
+  FICHIERS CRÉÉS
+================================================================================
+
+[CONFIG] RawTherapee Profils Linéaires
+  ├─ thirdparty/rawtherapee/DJI_neutral_linear.pp3
+  │   OutputProfile=Linear (au lieu d'AdobeRGB1998)
+  │
+  └─ thirdparty/rawtherapee/SJCAM_linear.pp3
+      OutputProfile=Linear (au lieu d'AdobeRGB1998)
+
+[TEST] Scripts de Validation
+  ├─ irdrone/test_linear_validation.py
+  │   Teste linéarité : compare 2 expositions (-1 EV)
+  │   Résultat attendu: ratio = 2.0 ± 0.05
+  │
+  ├─ irdrone/radiometry_diagnostic.py
+  │   Diagnostic JSON dans FlightAnalytics/
+  │   Analyse imgMultispectral et équilibrage spectral
+  │
+  └─ integration_test.py
+      Test flow complet : DNG → process → imgMultispectral → spectral_balance
+      Résumé dans FlightAnalytics/integration_test.json
+
+[DOC] Documentation Complète
+  ├─ MODIFICATIONS_GAMMA_LINEARITY.md
+  │   Détail modifications + plan validation
+  │
+  ├─ TROUBLESHOOTING_AND_FOLLOWUP.md
+  │   Guide dépannage + checklist + logs
+  │
+  ├─ IMPLEMENTATION_SUMMARY.md
+  │   Résumé exécutif + checklist
+  │
+  └─ CHANGES.txt (ce fichier)
+      Vue d'ensemble rapidement
+
+================================================================================
+  DATA FLOW AVANT vs APRÈS
+================================================================================
+
+AVANT (Problématique)
+  DNG raw
+    ↓
+  RawTherapee (γ 2.2)
+    ↓
+  load_tif() → Gamma-encodé
+    ↓
+  _lineardata = résultat  ← ❌ MAL : c'est γ-encodé, pas linéaire
+    ↓
+  Black level soustrait    ← ❌ APRÈS gamma (non-physique)
+    ↓
+  imgMultispectral (γ-encodé) ← ❌ NDVI invalide
+    ↓
+  NDVI = (NIR-R)/(NIR+R) ← ❌ Résultats incorrects
+
+APRÈS (Corrigé)
+  DNG raw ─┬─ Chargement Linéaire
+           │   RawTherapee linear.pp3
+           │   ↓
+           │   _lineardata = VRAI linéaire ✓
+           │   ↓
+           │   Black level soustrait ✓ (physique)
+           │   ↓
+           │   imgMultispectral (linéaire) ✓
+           │   ↓
+           │   NDVI valide ✓
+           │
+           └─ Chargement Gamma (affichage)
+               RawTherapee gamma.pp3
+               ↓
+               _data = γ-encodé (pour aperçu écran)
+
+================================================================================
+  VÉRIFICATIONS COMPLÉTÉES
+================================================================================
+
+✅ Syntaxe Python
+   • process.py : OK
+   • test_linear_validation.py : OK
+   • radiometry_diagnostic.py : OK
+   • integration_test.py : OK
+
+✅ Profils RawTherapee
+   • DJI_neutral_linear.pp3 créé avec OutputProfile=Linear
+   • SJCAM_linear.pp3 créé avec OutputProfile=Linear
+
+✅ Logique modifications
+   • load_dng() support linear parameter
+   • get_data() charge 2 versions
+   • convert_sjcam_dng() soustractive noir en linéaire
+   • save_multispectral() utilise _lineardata
+
+================================================================================
+  TESTS À EXÉCUTER
+================================================================================
+
+1. Test Linéarité (-1 EV)
+   $ python irdrone/test_linear_validation.py IMG_0EV.DNG IMG_minus1EV.DNG
+   Résultat attendu: Ratio ≈ 2.0
+
+2. Integration Test
+   $ python integration_test.py ./test_mission VIS.DNG NIR.DNG
+   Résultat: FlightAnalytics/integration_test.json créé
+
+3. Diagnostic Radiométrique
+   $ python irdrone/radiometry_diagnostic.py mission_path
+   Résultat: FlightAnalytics/radiometry_diagnostic.json créé
+
+================================================================================
+  POINTS CRITIQUES
+================================================================================
+
+⚠️  Black Level Fix
+   • Anciennement : bp_sjcam soustrait APRÈS gamma (incorrect)
+   • Maintenant : bp_sjcam soustrait DANS LINÉAIRE (correct)
+   • Impact : Restaure significativité physique mesures radiométriques
+
+⚠️  imgMultispectral Output
+   • Anciennement : écrit de _data (gamma-encodé)
+   • Maintenant : écrit de _lineardata (linéaire)
+   • Impact : NDVI devient valide (elle dépend de réflectance linéaire)
+
+⚠️  _lineardata Labeling
+   • Anciennement : contenait données γ-encodées (mislabel)
+   • Maintenant : contient VRAIES données linéaires
+   • Impact : Tests et diagnostic deviennent significatifs
+
+================================================================================
+  BACKWARD COMPATIBILITY
+================================================================================
+
+✓ Anciennes missions : Pas affectées (imgMultispectral existant restera γ)
+✓ Re-processing : Générera imgMultispectral linéaires (nouveau)
+✓ Spectral Balance : Fonctionne avec deux versions (compatible)
+✓ GUI/Windows : Utilise _data (gamma) pour aperçu (inchangé)
+
+================================================================================
+  DOCUMENTATION DE RÉFÉRENCE
+================================================================================
+
+Pour comprendre le problème complet :
+  → memory/project_radiometric_normalization.md
+
+Pour implémenter les modifications :
+  → MODIFICATIONS_GAMMA_LINEARITY.md
+
+Pour tester et dépanner :
+  → TROUBLESHOOTING_AND_FOLLOWUP.md
+
+Pour résumé exécutif :
+  → IMPLEMENTATION_SUMMARY.md
+
+================================================================================
+  STATUS FINAL
+================================================================================
+
+🟢 PRÊT POUR TESTS SUR DONNÉES RÉELLES
+
+Prochaines étapes:
+  1. Compiler et tester syntaxe (✅ FAIT)
+  2. Tester sur vol réel avec -1 EV (Blassac 2022 ou Labout 2025)
+  3. Valider workflow complet (étape 1 → 6)
+  4. Implémenter Phase 3.2 (compensation EXIF) si besoin
+

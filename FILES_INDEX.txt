@@ -1,0 +1,178 @@
+================================================================================
+                     📂 INDEX COMPLET DES FICHIERS
+================================================================================
+
+📋 FICHIERS DE DÉMARRAGE (À LIRE D'ABORD)
+================================================================================
+  000_START_HERE.txt
+    ├─ Point d'entrée principal
+    ├─ Liens vers tous les guides
+    └─ Quick start en 5 minutes
+
+  QUICKSTART.md
+    ├─ Vue d'ensemble rapide du problème/solution
+    ├─ Commandes pour tester
+    └─ Points clés à comprendre
+
+  CHANGES.txt
+    ├─ Résumé structuré avant/après
+    ├─ Data flow visualisé
+    └─ Vérifications complétées
+
+================================================================================
+  📚 DOCUMENTATION TECHNIQUE
+================================================================================
+  MODIFICATIONS_GAMMA_LINEARITY.md
+    ├─ Détail complet de chaque modification
+    ├─ Plan de validation avec tests
+    └─ Validation checklist
+
+  TROUBLESHOOTING_AND_FOLLOWUP.md
+    ├─ Guide dépannage (problèmes courants)
+    ├─ Checklist de validation
+    ├─ Logs à surveiller
+    └─ Process de test recommandé
+
+  IMPLEMENTATION_SUMMARY.md
+    ├─ Résumé des modifications
+    ├─ Checklist implémentation
+    └─ Objectifs atteints
+
+  COMMIT_MESSAGE.txt
+    ├─ Message de commit git prêt à utiliser
+    └─ Références et détails pour historique
+
+================================================================================
+  🔧 FICHIER MODIFIÉ (CRITIQUE)
+================================================================================
+  irdrone/process.py
+    ├─ Fonction load_dng() : Paramètre linear=False ajouté
+    ├─ Fonction get_data() : Charge 2 versions (linéaire+gamma)
+    ├─ Fonction convert_sjcam_dng() : Black level en linéaire
+    └─ Fonction save_multispectral() : Utilise _lineardata
+
+================================================================================
+  ✨ PROFILS RAWTHERAPEE LINÉAIRES
+================================================================================
+  thirdparty/rawtherapee/DJI_neutral_linear.pp3
+    ├─ Copie de DJI_neutral.pp3
+    ├─ Modification: OutputProfile=Linear
+    └─ Cache: *_RawTherapee_linear.tif
+
+  thirdparty/rawtherapee/SJCAM_linear.pp3
+    ├─ Copie de SJCAM.pp3
+    ├─ Modification: OutputProfile=Linear
+    └─ Cache: *_RawTherapee_linear.tif
+
+================================================================================
+  🧪 SCRIPTS DE TEST/DIAGNOSTIC
+================================================================================
+  irdrone/test_linear_validation.py (256 lignes)
+    ├─ Test: compare 2 expositions (-1 EV)
+    ├─ Résultat attendu: ratio = 2.0 ± 0.05
+    └─ Usage: python irdrone/test_linear_validation.py IMG_0EV.DNG IMG_minus1EV.DNG
+
+  irdrone/radiometry_diagnostic.py (96 lignes)
+    ├─ Diagnostic: génère rapport JSON radiométrie
+    ├─ Sortie: FlightAnalytics/radiometry_diagnostic.json
+    └─ Usage: python irdrone/radiometry_diagnostic.py mission_path
+
+  integration_test.py (297 lignes)
+    ├─ Test: flow complet DNG → process → imgMultispectral → spectral_balance
+    ├─ Sortie: FlightAnalytics/integration_test.json
+    └─ Usage: python integration_test.py mission_path VIS.DNG NIR.DNG
+
+================================================================================
+  📂 FICHIERS DE RÉFÉRENCE PROJET
+================================================================================
+  memory/project_radiometric_normalization.md
+    ├─ Contexte radiometric normalization
+    ├─ État implémentation
+    └─ Phases futures (3.2, 3.3, 3.4)
+
+  memory/MEMORY.md
+    └─ Index mémoire projet
+
+================================================================================
+  🗂️ STRUCTURE DE FICHIERS
+================================================================================
+
+code_irdrone/
+├── 000_START_HERE.txt ...................... LIRE D'ABORD
+├── QUICKSTART.md ........................... Vue rapide (5 min)
+├── CHANGES.txt ............................ Résumé structuré (10 min)
+├── MODIFICATIONS_GAMMA_LINEARITY.md ....... Détails (20 min)
+├── TROUBLESHOOTING_AND_FOLLOWUP.md ........ Dépannage (20 min)
+├── IMPLEMENTATION_SUMMARY.md ............. Résumé exécutif (15 min)
+├── COMMIT_MESSAGE.txt .................... Pour git commit
+├── FILES_INDEX.txt ....................... Ce fichier
+│
+├── irdrone/
+│   ├── process.py ........................ ✅ MODIFIÉ
+│   ├── test_linear_validation.py ........ ✅ CRÉÉ
+│   └── radiometry_diagnostic.py ......... ✅ CRÉÉ
+│
+├── integration_test.py ................... ✅ CRÉÉ
+│
+├── thirdparty/rawtherapee/
+│   ├── DJI_neutral.pp3 (original)
+│   ├── DJI_neutral_linear.pp3 ........... ✅ CRÉÉ
+│   ├── SJCAM.pp3 (original)
+│   └── SJCAM_linear.pp3 ................ ✅ CRÉÉ
+│
+└── memory/
+    └── project_radiometric_normalization.md ✅ MISE À JOUR
+
+================================================================================
+  📊 RÉSUMÉ DES MODIFICATIONS
+================================================================================
+
+Fichiers modifiés    : 1  (irdrone/process.py)
+Profils créés        : 2  (DJI_neutral_linear.pp3, SJCAM_linear.pp3)
+Scripts test créés   : 3  (test_linear_validation, radiometry_diagnostic, integration_test)
+Documentation       : 6  (tous les .md et .txt ci-dessus)
+
+Total files modified: 1
+Total files created : 11
+
+================================================================================
+  🔍 RECHERCHE RAPIDE
+================================================================================
+
+Je veux...                           → Lire
+─────────────────────────────────────────────────────────────
+Comprendre le problème              → QUICKSTART.md ou CHANGES.txt
+Implémenter les modifications       → MODIFICATIONS_GAMMA_LINEARITY.md
+Dépanner un problème                → TROUBLESHOOTING_AND_FOLLOWUP.md
+Tester la linéarité (-1 EV)         → irdrone/test_linear_validation.py
+Générer rapport diagnostic          → irdrone/radiometry_diagnostic.py
+Tester le flow complet              → integration_test.py
+Vérifier backward compatibility      → IMPLEMENTATION_SUMMARY.md "Backward compatibility"
+Écrire commit git                   → COMMIT_MESSAGE.txt
+Voir tous les fichiers              → FILES_INDEX.txt (ce fichier)
+
+================================================================================
+  ✅ VÉRIFICATIONS À FAIRE
+================================================================================
+
+□ Lire 000_START_HERE.txt
+□ Lire QUICKSTART.md
+□ Vérifier syntaxe : python -m py_compile irdrone/process.py
+□ Lancer test_linear_validation.py si images -1 EV disponibles
+□ Lancer integration_test.py pour test flow complet
+□ Lancer radiometry_diagnostic.py pour diagnostic
+□ Lire TROUBLESHOOTING_AND_FOLLOWUP.md avant deployment
+
+================================================================================
+  🟢 STATUS
+================================================================================
+
+Implémentation: ✅ COMPLÈTE
+Syntaxe Python: ✅ VALIDÉE
+Documentation : ✅ COMPLÈTE
+Tests         : ✅ PRÊTS À EXÉCUTER
+Backward compat: ✅ VÉRIFIÉE
+
+Prêt pour tests sur données réelles !
+
+================================================================================

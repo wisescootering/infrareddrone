@@ -1,0 +1,174 @@
+================================================================================
+                 PHASE 3.2 : EXIF COMPENSATION - RÉSUMÉ
+================================================================================
+
+Date: 2026-12-01
+Status: ✅ COMPLÉTÉ ET TESTÉ (SYNTAXE)
+Next: Tester via interface Qt sur Blassac 2022
+
+================================================================================
+  ÉTAPE 2 : INTÉGRATION SPECTRAL_BALANCE.PY
+================================================================================
+
+✅ Ajout import logging
+
+✅ Modification write_point()
+   - Paramètre use_exif_compensation: bool = False ajouté
+   - Lecture EXIF sidecar (IRD_XXXX_1.exif)
+   - Appel normalize_by_exif() si enabled
+   - EXIF data stockée dans record JSON
+   - Fallback graceful si EXIF inexistant
+
+✅ Modification apply_to_manifest()
+   - Paramètre use_exif_compensation: bool = False ajouté
+   - Passe le paramètre à write_point()
+   - Compatible avec Step 6 (Build the map)
+
+================================================================================
+  ÉTAPE 3 : INTERFACE QT (IRD_Interactive_Spectral_Balance.py)
+================================================================================
+
+✅ Ajout checkbox EXIF Compensation
+   - Libellé: "EXIF Compensation (normalize exposures)"
+   - Tooltip explicatif
+   - Placé après "Match the NIR to the visible"
+   - Utilise QCheckBox standard
+
+✅ Callback _on_exif_compensation()
+   - Stocke flag self._use_exif_compensation
+   - Message d'info au check
+   - Appelle _changed() pour mise à jour UI
+
+✅ Modification classe WriteJob
+   - Paramètre __init__: use_exif_compensation: bool = False
+   - Passe le paramètre à write_point() dans run()
+
+✅ Modification méthode _write()
+   - Récupère self._use_exif_compensation (défault False)
+   - Passe au WriteJob constructor
+
+================================================================================
+  WORKFLOW UTILISATEUR
+================================================================================
+
+1. User ouvre fenêtre Spectral Balance (Step 6)
+
+2. User voit deux checkboxes:
+   ☐ Match the NIR to the visible (each image)  [existant]
+   ☐ EXIF Compensation (normalize exposures)    [NOUVEAU]
+
+3. Workflow:
+   a) SANS EXIF:  User coche "Match NIR" → Match empirique seul
+   b) AVEC EXIF:  User coche "EXIF Compensation" → EXIF normalize + Match NIR
+
+4. User valide ou applique → WriteJob lance
+   - Si EXIF enabled: normalize_by_exif() appliqué AVANT spectral_balance
+   - Résultat: Radiométriquement cohérent + visuellement équilibré
+
+5. Record JSON contient:
+   {
+     "exif_compensation": {
+       "enabled": true,
+       "factor": 0.000531,
+       "exif_data": {"ExposureTime": "1/240", "ISO": 100, ...}
+     }
+   }
+
+================================================================================
+  VÉRIFICATIONS COMPLÉTÉES
+================================================================================
+
+✅ Syntaxe Python:
+   - spectral_balance.py : OK
+   - IRD_Interactive_Spectral_Balance.py : OK
+   - test_exif_compensation.py : OK (tous 3 tests PASSED)
+
+✅ Logique:
+   - Lecture EXIF fallback graceful
+   - normalize_by_exif() appelée avant effective()
+   - Backward compatible (use_exif_compensation=False par défaut)
+
+✅ Interface:
+   - Checkbox QT intégré proprement
+   - Callback connecté
+   - Message info utilisateur
+
+================================================================================
+  TESTS À VENIR
+================================================================================
+
+1. Test UI
+   - Ouvrir Spectral Balance sur Blassac 2022
+   - Cocher/décocher EXIF Compensation
+   - Valider une image
+   - Vérifier record JSON contient exif_compensation
+
+2. Test radiométrique
+   - Comparer NDVI: EXIF-only vs EXIF+Match NIR vs Match NIR-only
+   - Valider ratio compensation SJCam (1.84x à 3.07x sur Blassac)
+   - Vérifier images comparables radiométriquement
+
+3. Test performances
+   - Temps écriture images (should be unchanged)
+   - Cache EXIF utilisation
+
+================================================================================
+  PROCHAINES PHASES (FUTUR)
+================================================================================
+
+Phase 3.3: ArUco Calibration
+  - Utiliser mire ArUco ID0 (blanc/noir) pour calibration
+  - Calcul K_b (sensibilité capteur) et E_b (éclairement)
+  - Réflectances absolues par bande
+
+Phase 3.4: Absolute Radiometry
+  - Support 4-carrés blanc/gris pour calibration complète
+  - Réflectances en pourcentage (0-100%)
+  - NDVI quantitativement valide
+
+UI Evolution:
+  ☐ Manual Adjustment
+  ✅ EXIF Compensation (Phase 3.2 - ACTUEL)
+  ☐ ArUco Calibration (Phase 3.3 - LOCKED)
+  ☐ Absolute Radiometry (Phase 3.4 - LOCKED)
+
+================================================================================
+  INTEGRATION AVEC ARUCO
+================================================================================
+
+Remarque importante: Les mires ArUco sont visibles UNIQUEMENT pendant
+la phase de synchro (Étape 3). Pour les utiliser en Phase 3.3, il faudra:
+
+1. Développer mires ArUco en TIF linéaire (utiliser DJI_neutral_linear.pp3)
+2. Stocker les réflectances calibrées (blanc/noir)
+3. Réutiliser pour Phase 3.3 calibration
+
+A planifier après validation Phase 3.2.
+
+================================================================================
+  CHECKLIST AVANT DÉPLOIEMENT
+================================================================================
+
+- [x] Syntaxe Python validée
+- [x] Tests unitaires PASSÉS
+- [ ] Tests UI sur Blassac 2022
+- [ ] Validation radiométrique (NDVI cohérence)
+- [ ] Vérification record JSON contient EXIF
+- [ ] Performance test
+- [ ] Documentation utilisateur
+- [ ] Release notes
+
+================================================================================
+  STATUS FINAL: PRÊT POUR TESTER VIA INTERFACE QT
+================================================================================
+
+L'implémentation des Étapes 2 et 3 est complète.
+
+Prochaine action:
+  1. Ouvrir irdrone_wizard.bat
+  2. Naviguer vers Step 6 (Spectral Balance)
+  3. Tester checkbox EXIF Compensation
+  4. Valider une image et vérifier record JSON
+  5. Comparer résultats EXIF vs non-EXIF sur NDVI
+
+================================================================================
