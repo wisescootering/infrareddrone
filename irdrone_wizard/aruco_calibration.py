@@ -14,6 +14,44 @@ import cv2
 import numpy as np
 
 
+def load_zhang_calibration(camera_name: str) -> Optional[Dict]:
+    """Load Zhang calibration parameters for camera.
+
+    Parameters:
+      camera_name: 'DJI', 'DJI_RAW', 'M20', 'M20_RAW', or 'sjcam'
+
+    Returns:
+      Calibration dict with 'mtx' (camera matrix) and 'dist' (distortion coeff)
+    """
+    # Map to calibration folder
+    camera_map = {
+        'DJI': 'DJI',
+        'DJI_RAW': 'DJI_RAW',
+        'M20': 'M20',
+        'M20_RAW': 'M20_RAW',
+        'sjcam': 'sjcam',
+        'SJCam': 'sjcam',
+        'SJCAM': 'sjcam',
+    }
+
+    folder_name = camera_map.get(camera_name)
+    if not folder_name:
+        logging.warning(f"Unknown camera: {camera_name}")
+        return None
+
+    try:
+        cal_file = Path(__file__).parent.parent / "calibration" / folder_name / "calibration.json"
+        if not cal_file.exists():
+            logging.warning(f"Calibration file not found: {cal_file}")
+            return None
+
+        with open(cal_file, 'r') as f:
+            return json.load(f)
+    except Exception as e:
+        logging.error(f"Error loading calibration: {e}")
+        return None
+
+
 def locate_aruco_checkerboard_squares(corners: np.ndarray) -> np.ndarray:
     """
     Locate centers of 16 squares in a 4x4 ArUco checkerboard pattern.
