@@ -75,7 +75,11 @@ def undistort_image(image: np.ndarray, zhang_calib: Dict) -> np.ndarray:
 
 def load_raw_dng(path: str) -> Optional[np.ndarray]:
     """
-    Load DNG file as linear uint16 using rawpy (with fallback).
+    Load DNG file as linear uint16 using multiple strategies.
+
+    1. Try rawpy first (fastest if it works)
+    2. Try RawTherapee CLI conversion (most reliable for non-Adobe DNG)
+    3. Try cv2 fallback as last resort
 
     Parameters:
       path: Path to DNG file
@@ -87,38 +91,73 @@ def load_raw_dng(path: str) -> Optional[np.ndarray]:
         import rawpy
 
         with rawpy.imread(path) as raw:
-            # Get raw Bayer data as uint16
             data = raw.raw_image_visible.copy().astype(np.uint16)
 
-            # Check if data is valid (not empty/zero)
             if data is not None and data.size > 0 and data.max() > 0:
+                logging.debug(f"✓ rawpy loaded: {Path(path).name}")
                 return data
             else:
-                logging.debug(f"rawpy returned empty/zero data for {path}, trying fallback")
+                logging.debug(f"rawpy returned empty data, trying RawTherapee")
 
-    except ImportError:
-        logging.warning("rawpy not installed - trying fallback")
     except Exception as e:
-        logging.debug(f"rawpy failed for {path}: {e}, trying fallback")
+        logging.debug(f"rawpy failed: {e}")
 
-    # Fallback: try cv2.imread with uint16 flag
+    # Try RawTherapee CLI conversion (most reliable for SJCam)
+    try:
+        import subprocess
+        import tempfile
+
+        path_obj = Path(path)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_tif = Path(tmpdir) / f"{path_obj.stem}_linear.tif"
+
+            # Use RawTherapee to convert DNG to linear TIF
+            rt_cmd = [
+                "rawtherapee",
+                "-c",  # CLI mode
+                str(path_obj),  # Input DNG
+                "-o", str(tmpdir),  # Output folder
+                "-tz",  # Use timezone from EXIF
+                "-p", str(Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "SJCAM_linear.pp3")
+                       if "NIR" in str(path) or "nir" in str(path)
+                       else str(Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "DJI_neutral_linear.pp3")
+            ]
+
+            logging.debug(f"Running: {' '.join(rt_cmd)}")
+            result = subprocess.run(rt_cmd, capture_output=True, timeout=30)
+
+            if result.returncode == 0:
+                # Find the generated TIF
+                tif_files = list(Path(tmpdir).glob("*.tif"))
+                if tif_files:
+                    tif_path = tif_files[0]
+                    from image_io import imread
+                    data = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+                    if data is not None and data.size > 0:
+                        logging.debug(f"✓ RawTherapee loaded: {Path(path).name}")
+                        return data
+
+    except Exception as e:
+        logging.debug(f"RawTherapee failed: {e}")
+
+    # Fallback: try cv2.imread
     try:
         from image_io import imread
 
         data = imread(path, cv2.IMREAD_UNCHANGED)
         if data is not None and data.size > 0:
-            # Ensure uint16
             if data.dtype == np.uint16:
+                logging.debug(f"✓ cv2.imread loaded: {Path(path).name}")
                 return data
             elif data.dtype != np.uint8:
                 return data.astype(np.uint16)
             else:
-                # uint8 from opencv, upscale
                 return (data.astype(np.uint16) * 256)
 
     except Exception as e:
-        logging.warning(f"Fallback imread also failed: {e}")
+        logging.debug(f"cv2.imread also failed: {e}")
 
+    logging.warning(f"❌ Cannot load {Path(path).name} with any method")
     return None
 
 

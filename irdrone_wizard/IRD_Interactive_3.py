@@ -1047,13 +1047,25 @@ class DialogSynchroAruco(QDialog):
         # Phase 3.3: Run complete ArUco calibration pipeline
         try:
             from aruco_calibration import run_phase_3_3_pipeline
-            pipeline_result = run_phase_3_3_pipeline(Path(self.folderMissionPath))
+
+            def phase33_progress(message: str, percent=None):
+                """Callback to display Phase 3.3 progress."""
+                self._log(message)
+                if percent is not None:
+                    self.progress_bar.setValue(percent)
+                    self.progress_label.setText(f"Phase 3.3: {percent}%")
+
+            pipeline_result = run_phase_3_3_pipeline(Path(self.folderMissionPath), phase33_progress)
             if pipeline_result:
                 created = pipeline_result.get("created_quadruplets", 0)
-                self._log(f"Phase 3.3: Pipeline complete - {created} quadruplets processed")
-                self._log("Phase 3.3: Results saved to Synchro/aruco_calibration_results/")
+                self._log(f"✓ Phase 3.3: Pipeline complete - {created} quadruplets processed")
+                self._log("✓ Results saved to Synchro/aruco_calibration_results/")
+            else:
+                self._log("❌ Phase 3.3: Pipeline failed or returned no results")
         except Exception as e:
-            self._log(f"Phase 3.3: Pipeline failed: {e}")
+            self._log(f"❌ Phase 3.3: Pipeline failed: {e}")
+            import traceback
+            self._log(traceback.format_exc())
 
         self.timeshift_plot_label.setText("Image pairing completed.")
         self.progress_label.setText("Image pairing completed.")
