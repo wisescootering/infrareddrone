@@ -1320,14 +1320,19 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
         progress(f"Mission: {mission_path.name}")
         progress("=" * 60)
 
-        # Étape 2: Create quadruplets
-        progress("\n📊 Étape 2: Creating TIF quadruplets...")
-        created = create_aruco_quadruplets(mission_path)
-        if created is None or created == 0:
-            progress("❌ No quadruplets created - cannot continue")
+        # Étape 2: Create TIF files from VIS and NIR
+        progress("\n📊 Étape 2: Creating TIF files (VIS + NIR)...")
+        result = create_aruco_quadruplets(mission_path)
+        if result is None:
+            progress("❌ Error creating TIF files - cannot continue")
             return None
 
-        progress(f"✓ Étape 2 complete: {created} quadruplets created", 25)
+        created_vis, created_nir = result
+        if created_vis == 0 and created_nir == 0:
+            progress("❌ No TIF files created - cannot continue")
+            return None
+
+        progress(f"✓ Étape 2 complete: {created_vis} VIS + {created_nir} NIR TIF files created", 25)
 
         # Étape 3: Detect ArUco
         progress("\n🔍 Étape 3: Detecting ArUco ID0...")
