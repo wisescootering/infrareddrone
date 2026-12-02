@@ -375,49 +375,68 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
     try:
         from image_io import imwrite
 
+        logging.info("Identifying synchro images...")
         # Identify synchro images only
         synchro_pairs = identify_synchro_images(mission_path)
         if not synchro_pairs:
-            logging.warning("No synchro image pairs identified")
+            logging.error("❌ No synchro image pairs identified - cannot continue")
             return None
 
+        logging.info(f"✓ Found {len(synchro_pairs)} synchro pairs")
+
+        logging.info("Loading Zhang calibrations...")
         # Load calibrations
         cal_dji = load_zhang_calibration('DJI')
         cal_sjcam = load_zhang_calibration('sjcam')
 
         if not cal_dji or not cal_sjcam:
-            logging.warning("Cannot load Zhang calibrations - skipping TIF creation")
+            logging.error("❌ Cannot load Zhang calibrations")
             return 0
+
+        logging.info("✓ Calibrations loaded")
 
         # Create output folder
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         aruco_folder.mkdir(parents=True, exist_ok=True)
 
-        logging.info(f"Creating ArUco quadruplets in {aruco_folder}")
-        logging.info(f"Total synchro pairs: {len(synchro_pairs)}")
+        logging.info(f"Creating TIF quadruplets in {aruco_folder}")
 
         created_count = 0
         aerial_photo = mission_path / "AerialPhotography"
 
-        for vis_filename, nir_filename in synchro_pairs.items():
+        for idx, (vis_filename, nir_filename) in enumerate(synchro_pairs.items()):
             try:
+                logging.info(f"[{idx+1}/{len(synchro_pairs)}] Processing {vis_filename}...")
+
                 # Load VIS DNG as linear uint16
                 vis_path = aerial_photo / "VIS" / vis_filename
+                logging.debug(f"  Loading VIS: {vis_path.name}")
                 vis_raw = load_raw_dng(str(vis_path))
                 if vis_raw is None:
-                    logging.warning(f"Cannot read VIS: {vis_path.name}")
+                    logging.error(f"  ❌ Cannot read VIS: {vis_path.name}")
                     continue
+
+                logging.debug(f"  VIS loaded: shape={vis_raw.shape}, dtype={vis_raw.dtype}, "
+                            f"min={vis_raw.min()}, max={vis_raw.max()}")
 
                 # Load NIR DNG as linear uint16
                 nir_path = aerial_photo / "NIR" / nir_filename
+                logging.debug(f"  Loading NIR: {nir_path.name}")
                 nir_raw = load_raw_dng(str(nir_path))
                 if nir_raw is None:
-                    logging.warning(f"Cannot read NIR: {nir_path.name}")
+                    logging.error(f"  ❌ Cannot read NIR: {nir_path.name}")
                     continue
 
+                logging.debug(f"  NIR loaded: shape={nir_raw.shape}, dtype={nir_raw.dtype}, "
+                            f"min={nir_raw.min()}, max={nir_raw.max()}")
+
                 # Undistort both
+                logging.debug("  Undistorting...")
                 vis_undist = undistort_image(vis_raw, cal_dji)
                 nir_undist = undistort_image(nir_raw, cal_sjcam)
+
+                logging.debug(f"  After undistort: VIS shape={vis_undist.shape}, "
+                            f"NIR shape={nir_undist.shape}")
 
                 # Ensure same size
                 h, w = vis_undist.shape[:2]
@@ -425,6 +444,7 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
 
                 # Create 4-band TIF (R, G, B from VIS red, NIR, NIR, NIR)
                 # For single-band sensors, duplicate the band
+                logging.debug("  Stacking bands...")
                 quadruplet = np.stack([
                     vis_undist,  # Red
                     vis_undist,  # Green (duplicate)
@@ -432,25 +452,28 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
                     nir_undist   # NIR
                 ], axis=-1).astype(np.uint16)
 
+                logging.debug(f"  Quadruplet created: shape={quadruplet.shape}, dtype={quadruplet.dtype}")
+
                 # Save TIF
                 output_name = f"aruco_{vis_filename.split('_')[1].split('.')[0]}.tif"
                 output_path = aruco_folder / output_name
 
+                logging.debug(f"  Writing TIF: {output_path.name}")
                 if imwrite(str(output_path), quadruplet):
-                    logging.info(f"Created: {output_name}")
+                    logging.info(f"  ✓ Created: {output_name}")
                     created_count += 1
                 else:
-                    logging.warning(f"Failed to write: {output_path}")
+                    logging.error(f"  ❌ Failed to write: {output_path}")
 
             except Exception as e:
-                logging.warning(f"Pair {vis_filename}/{nir_filename}: {e}")
+                logging.error(f"  ❌ Error processing {vis_filename}: {e}", exc_info=True)
                 continue
 
-        logging.info(f"ArUco quadruplets creation complete: {created_count} pairs")
+        logging.info(f"✓ ArUco quadruplets creation complete: {created_count} pairs created")
         return created_count
 
     except Exception as e:
-        logging.error(f"Error creating ArUco quadruplets: {e}")
+        logging.error(f"❌ Error creating ArUco quadruplets: {e}", exc_info=True)
         return None
 
 
@@ -565,7 +588,7 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
 
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         if not aruco_folder.exists():
-            logging.warning(f"ArUco folder not found: {aruco_folder}")
+            logging.error(f"❌ ArUco folder not found: {aruco_folder}")
             return {}
 
         # ArUco detector
@@ -575,21 +598,29 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
         results = {}
         tif_files = sorted(aruco_folder.glob("aruco_*.tif"))
 
-        logging.info(f"Detecting ArUco ID0 in {len(tif_files)} quadruplets")
+        logging.info(f"🔍 Detecting ArUco ID0 in {len(tif_files)} quadruplets")
 
-        for tif_path in tif_files:
+        for idx, tif_path in enumerate(tif_files):
             try:
+                logging.info(f"[{idx+1}/{len(tif_files)}] Reading {tif_path.name}...")
+
                 # Load 4-band TIF
                 quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
                 if quadruplet is None:
-                    logging.warning(f"Cannot read: {tif_path.name}")
+                    logging.error(f"  ❌ Cannot read: {tif_path.name}")
                     continue
 
+                logging.debug(f"  TIF loaded: shape={quadruplet.shape}, dtype={quadruplet.dtype}")
+
                 band_results = {}
+                detected_count = 0
 
                 # Detect ID0 in each band
                 for band_idx in range(quadruplet.shape[2]):
                     band = quadruplet[:, :, band_idx]
+
+                    logging.debug(f"  Band {band_idx}: min={band.min()}, max={band.max()}, "
+                                f"mean={band.mean():.1f}")
 
                     # Normalize to uint8 for ArUco detection
                     if band.dtype == np.uint16:
@@ -598,6 +629,9 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
                         band_uint8 = (np.clip(band, 0, 1) * 255).astype(np.uint8)
                     else:
                         band_uint8 = band.astype(np.uint8)
+
+                    logging.debug(f"  Band {band_idx} normalized: dtype={band_uint8.dtype}, "
+                                f"min={band_uint8.min()}, max={band_uint8.max()}")
 
                     corners, ids, rejected = detector.detectMarkers(band_uint8)
 
@@ -613,26 +647,27 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
                                 "center": center.tolist(),
                                 "corners": id0_corners[0].tolist()
                             }
+                            detected_count += 1
+                            logging.info(f"  ✓ Band {band_idx}: ArUco ID0 detected at {center}")
                         else:
                             band_results[f"band_{band_idx}"] = {"detected": False}
+                            logging.debug(f"  Band {band_idx}: Detected {len(ids)} markers but no ID0")
                     else:
                         band_results[f"band_{band_idx}"] = {"detected": False}
+                        logging.debug(f"  Band {band_idx}: No markers detected")
 
                 results[tif_path.name] = band_results
-
-                # Log summary
-                detected_bands = sum(1 for r in band_results.values() if r.get("detected"))
-                logging.info(f"{tif_path.name}: ID0 detected in {detected_bands}/4 bands")
+                logging.info(f"  Result: {detected_count}/4 bands detected ArUco ID0")
 
             except Exception as e:
-                logging.warning(f"Error processing {tif_path.name}: {e}")
+                logging.error(f"  ❌ Error processing {tif_path.name}: {e}", exc_info=True)
                 continue
 
-        logging.info(f"ArUco detection complete: {len(results)} quadruplets analyzed")
+        logging.info(f"✓ ArUco detection complete: {len(results)} quadruplets analyzed")
         return results
 
     except Exception as e:
-        logging.error(f"Error detecting ArUco: {e}")
+        logging.error(f"❌ Error detecting ArUco: {e}", exc_info=True)
         return {}
 
 
@@ -940,7 +975,7 @@ def save_aruco_calibration_results(mission_path: Path,
         return False
 
 
-def run_phase_3_3_pipeline(mission_path: Path) -> Optional[Dict]:
+def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Optional[Dict]:
     """
     Execute complete Phase 3.3 ArUco calibration pipeline.
 
@@ -952,57 +987,72 @@ def run_phase_3_3_pipeline(mission_path: Path) -> Optional[Dict]:
 
     Parameters:
       mission_path: Path to mission
+      progress_callback: Optional function(message, percent) for progress updates
 
     Returns:
       Combined results dict, or None if error
     """
     mission_path = Path(mission_path)
 
+    def progress(msg, pct=None):
+        if progress_callback:
+            progress_callback(msg, pct)
+        logging.info(msg)
+
     try:
-        logging.info("=" * 60)
-        logging.info("Phase 3.3 ArUco Calibration Pipeline")
-        logging.info(f"Mission: {mission_path}")
-        logging.info("=" * 60)
+        progress("=" * 60)
+        progress("Phase 3.3 ArUco Calibration Pipeline")
+        progress(f"Mission: {mission_path.name}")
+        progress("=" * 60)
 
         # Étape 2: Create quadruplets
-        logging.info("\n--- Étape 2: Creating TIF quadruplets ---")
+        progress("\n📊 Étape 2: Creating TIF quadruplets...")
         created = create_aruco_quadruplets(mission_path)
         if created is None or created == 0:
-            logging.error("No quadruplets created - cannot continue")
+            progress("❌ No quadruplets created - cannot continue")
             return None
+
+        progress(f"✓ Étape 2 complete: {created} quadruplets created", 25)
 
         # Étape 3: Detect ArUco
-        logging.info("\n--- Étape 3: Detecting ArUco ID0 ---")
+        progress("\n🔍 Étape 3: Detecting ArUco ID0...")
         aruco_detections = detect_aruco_id0_in_quadruplets(mission_path)
         if not aruco_detections:
-            logging.error("No ArUco detections - cannot continue")
+            progress("❌ No ArUco detections found")
             return None
+
+        progress(f"✓ Étape 3 complete: {len(aruco_detections)} quadruplets analyzed", 50)
 
         # Save diagnostic images
-        logging.info("\n--- Saving diagnostic images ---")
+        progress("\n📸 Saving diagnostic images...")
         save_aruco_diagnostic_images(mission_path, aruco_detections)
+        progress("✓ Diagnostic images saved to Check_ARUCO/", 60)
 
         # Étape 4: Extract bib
-        logging.info("\n--- Étape 4: Extracting bib square values ---")
+        progress("\n📐 Étape 4: Extracting bib square values...")
         bib_extractions = locate_bib_in_quadruplets(mission_path, aruco_detections)
         if not bib_extractions:
-            logging.error("No bib extractions - cannot continue")
+            progress("❌ No bib extractions found")
             return None
+
+        progress(f"✓ Étape 4 complete: {len(bib_extractions)} quadruplets processed", 75)
 
         # Étape 5: Compute calibration
-        logging.info("\n--- Étape 5: Computing radiometric calibration ---")
+        progress("\n📈 Étape 5: Computing radiometric calibration...")
         calibration = compute_radiometric_calibration(mission_path, bib_extractions)
         if not calibration:
-            logging.error("Calibration computation failed")
+            progress("❌ Calibration computation failed")
             return None
 
+        progress("✓ Étape 5 complete: Calibration computed", 85)
+
         # Save results
-        logging.info("\n--- Saving results ---")
+        progress("\n💾 Saving results...")
         save_aruco_calibration_results(mission_path, aruco_detections, bib_extractions, calibration)
 
-        logging.info("\n" + "=" * 60)
-        logging.info("Phase 3.3 Pipeline Complete")
-        logging.info("=" * 60)
+        progress("\n" + "=" * 60)
+        progress("✓ Phase 3.3 Pipeline Complete")
+        progress("=" * 60, 100)
 
         return {
             "created_quadruplets": created,
@@ -1012,5 +1062,6 @@ def run_phase_3_3_pipeline(mission_path: Path) -> Optional[Dict]:
         }
 
     except Exception as e:
-        logging.error(f"Pipeline error: {e}")
+        progress(f"❌ Pipeline error: {e}")
+        logging.error(f"Pipeline error details:", exc_info=True)
         return None
