@@ -586,11 +586,13 @@ def _fallback_identify_synchro_images(mission_path: Path) -> Dict[str, str]:
 
 def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
     """
-    Create per-band TIFF files from VIS and NIR images using ranges from flight_timeline.json.
+    Create JPEG and TIF files from VIS and NIR DNGs using RawTherapee.
 
-    For each VIS/NIR image in the confirmed ranges, creates single-band TIFs:
-    - VIS: 3 bands (R, G, B) from DNG with undistort
-    - NIR: 1 band (blue channel for now) from DNG with RawTherapee
+    For each VIS/NIR image in the confirmed ranges:
+    - JPEG: 8-bit RGB with Aruco_Detection.pp3 profile (high contrast for detection)
+    - TIF: 16-bit RGB linear with neutral profile (for radiometry)
+
+    Uses flight_timeline.json "confirmed" ranges, processes VIS and NIR independently.
 
     Parameters:
       mission_path: Path to mission
@@ -601,8 +603,11 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
     mission_path = Path(mission_path)
 
     try:
-        from image_io import imwrite
+        from image_io import imread, imwrite
         from config import require_tool, rawtherapee_environment
+        import subprocess
+        import tempfile
+        import shutil
 
         # Get VIS and NIR ranges from flight_timeline.json
         vis_range, nir_range = get_vis_nir_ranges(mission_path)
@@ -610,15 +615,7 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
             logging.error("❌ Cannot read VIS/NIR ranges from flight_timeline.json")
             return None
 
-        # Load calibrations
-        logging.info("Loading Zhang calibration (DJI for VIS, SJCam for NIR)...")
-        cal_dji = load_zhang_calibration('DJI')
-        cal_sjcam = load_zhang_calibration('sjcam')
-        if not cal_dji:
-            logging.error("❌ Cannot load DJI calibration for VIS")
-            return None
-
-        logging.info("✓ Calibrations loaded")
+        logging.info("✓ Ranges loaded from flight_timeline.json")
 
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         aruco_folder.mkdir(parents=True, exist_ok=True)
@@ -630,95 +627,149 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
         created_vis = 0
         created_nir = 0
 
+        rt_path = require_tool("RAWTHERAPEEPATH")
+        aruco_profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
+        neutral_profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "DJI_neutral_linear.pp3"
+
+        if not aruco_profile.exists():
+            logging.warning(f"⚠ Aruco_Detection.pp3 not found, will use default")
+
         # ========== Process VIS images ==========
         logging.info(f"\n📊 Processing VIS images: {vis_range[0]:04d}-{vis_range[1]:04d}")
         vis_start, vis_end = vis_range
+
         for vis_num in range(vis_start, vis_end + 1):
             try:
                 vis_filename = f"VIS_{vis_num:04d}.dng"
                 vis_path = vis_folder / vis_filename
 
                 if not vis_path.exists():
-                    logging.debug(f"  ⊘ {vis_filename} not found, skipping")
+                    logging.debug(f"  ⊘ {vis_filename} not found")
                     continue
 
-                logging.info(f"  Processing {vis_filename}...")
+                logging.info(f"  {vis_filename}...")
 
-                # Load and undistort VIS
-                vis_raw = load_raw_dng(str(vis_path))
-                if vis_raw is None:
-                    logging.error(f"    ❌ Cannot read {vis_filename}")
-                    continue
+                # Create JPEG for ArUco detection (8-bit, high contrast)
+                jpeg_name = f"aruco_{vis_num:04d}_detect.jpg"
+                jpeg_path = aruco_folder / jpeg_name
 
-                vis_undist = undistort_image(vis_raw, cal_dji)
-                logging.debug(f"    VIS loaded and undistorted: {vis_undist.shape}")
+                cmd_jpeg = [rt_path, "-t", "-j95", "-o", str(jpeg_path)]
+                if aruco_profile.exists():
+                    cmd_jpeg.extend(["-p", str(aruco_profile)])
+                cmd_jpeg.extend(["-c", str(vis_path)])
 
-                # Save as 3 bands (R, G, B)
-                for band_idx, band_name in enumerate(["R", "G", "B"]):
-                    output_name = f"aruco_{vis_num:04d}_{band_name}.tif"
-                    output_path = aruco_folder / output_name
+                logging.debug(f"    Creating JPEG for detection...")
+                subprocess.call(cmd_jpeg, env=rawtherapee_environment(None),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                    if imwrite(str(output_path), vis_undist):
-                        logging.debug(f"    ✓ {output_name}")
+                # Create TIF for radiometry (16-bit, linear)
+                tif_name = f"aruco_{vis_num:04d}_radiometric.tif"
+                tif_path = aruco_folder / tif_name
+
+                cmd_tif = [rt_path, "-o", str(tif_path)]
+                if neutral_profile.exists():
+                    cmd_tif.extend(["-p", str(neutral_profile)])
+                cmd_tif.extend(["-c", str(vis_path)])
+
+                logging.debug(f"    Creating TIF for radiometry...")
+                subprocess.call(cmd_tif, env=rawtherapee_environment(None),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                # Verify TIF was created
+                if tif_path.exists():
+                    # Load TIF to extract bands and save separately
+                    tif_data = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+                    if tif_data is not None and len(tif_data.shape) == 3 and tif_data.shape[2] >= 3:
+                        # TIF has RGB bands - extract and save separately
+                        for band_idx, band_name in enumerate(["R", "G", "B"]):
+                            if band_idx < tif_data.shape[2]:
+                                band_data = tif_data[:, :, band_idx]
+                                band_tif_name = f"aruco_{vis_num:04d}_{band_name}.tif"
+                                band_tif_path = aruco_folder / band_tif_name
+                                if imwrite(str(band_tif_path), band_data):
+                                    logging.debug(f"    ✓ {band_tif_name}")
+                        created_vis += 1
                     else:
-                        logging.error(f"    ❌ Failed to write {output_name}")
-
-                created_vis += 1
-                logging.info(f"    ✓ VIS_{vis_num:04d} complete")
+                        logging.warning(f"    ⚠ TIF has unexpected format, skipping")
+                else:
+                    logging.error(f"    ❌ Failed to create TIF")
 
             except Exception as e:
-                logging.error(f"    ❌ Error: {e}", exc_info=True)
+                logging.error(f"    ❌ Error: {e}")
                 continue
 
         # ========== Process NIR images ==========
         logging.info(f"\n📊 Processing NIR images: {nir_range[0]:04d}-{nir_range[1]:04d}")
         nir_start, nir_end = nir_range
+
         for nir_num in range(nir_start, nir_end + 1):
             try:
                 nir_filename = f"NIR_{nir_num:04d}.dng"
                 nir_path = nir_folder / nir_filename
 
                 if not nir_path.exists():
-                    logging.debug(f"  ⊘ {nir_filename} not found, skipping")
+                    logging.debug(f"  ⊘ {nir_filename} not found")
                     continue
 
-                logging.info(f"  Processing {nir_filename}...")
+                logging.info(f"  {nir_filename}...")
 
-                # Load NIR and undistort if calibration available
-                nir_raw = load_raw_dng(str(nir_path))
-                if nir_raw is None:
-                    logging.error(f"    ❌ Cannot read {nir_filename}")
-                    continue
+                # Create JPEG for ArUco detection
+                jpeg_name = f"aruco_{nir_num:04d}_detect.jpg"
+                jpeg_path = aruco_folder / jpeg_name
 
-                if cal_sjcam:
-                    nir_undist = undistort_image(nir_raw, cal_sjcam)
+                cmd_jpeg = [rt_path, "-t", "-j95", "-o", str(jpeg_path)]
+                if aruco_profile.exists():
+                    cmd_jpeg.extend(["-p", str(aruco_profile)])
+                cmd_jpeg.extend(["-c", str(nir_path)])
+
+                logging.debug(f"    Creating JPEG for detection...")
+                subprocess.call(cmd_jpeg, env=rawtherapee_environment(None),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                # Create TIF for radiometry (16-bit, linear)
+                tif_name = f"aruco_{nir_num:04d}_radiometric.tif"
+                tif_path = aruco_folder / tif_name
+
+                cmd_tif = [rt_path, "-o", str(tif_path)]
+                if neutral_profile.exists():
+                    cmd_tif.extend(["-p", str(neutral_profile)])
+                cmd_tif.extend(["-c", str(nir_path)])
+
+                logging.debug(f"    Creating TIF for radiometry...")
+                subprocess.call(cmd_tif, env=rawtherapee_environment(None),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                # Verify TIF was created and extract blue channel
+                if tif_path.exists():
+                    tif_data = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
+                    if tif_data is not None:
+                        # Extract blue channel (index 2 for BGR order from OpenCV)
+                        if len(tif_data.shape) == 3 and tif_data.shape[2] >= 3:
+                            blue_channel = tif_data[:, :, 0]  # B is at index 0 in BGR
+                        else:
+                            blue_channel = tif_data
+
+                        nir_tif_name = f"aruco_{nir_num:04d}_NIR.tif"
+                        nir_tif_path = aruco_folder / nir_tif_name
+                        if imwrite(str(nir_tif_path), blue_channel):
+                            logging.debug(f"    ✓ {nir_tif_name} (blue channel)")
+                            created_nir += 1
+                    else:
+                        logging.warning(f"    ⚠ Cannot read TIF")
                 else:
-                    nir_undist = nir_raw
-                    logging.warning(f"    ⚠ No SJCam calibration, using raw data")
-
-                logging.debug(f"    NIR loaded: {nir_undist.shape}")
-
-                # For now: use blue channel only as simplified NIR band
-                # TODO: Later investigate summing R+G+B channels for NIR
-                output_name = f"aruco_{nir_num:04d}_NIR.tif"
-                output_path = aruco_folder / output_name
-
-                if imwrite(str(output_path), nir_undist):
-                    logging.info(f"    ✓ {output_name} (using blue channel)")
-                    created_nir += 1
-                else:
-                    logging.error(f"    ❌ Failed to write {output_name}")
+                    logging.error(f"    ❌ Failed to create TIF")
 
             except Exception as e:
-                logging.error(f"    ❌ Error: {e}", exc_info=True)
+                logging.error(f"    ❌ Error: {e}")
                 continue
 
-        logging.info(f"\n✓ Created {created_vis} VIS images + {created_nir} NIR images")
+        logging.info(f"\n✓ Created {created_vis} VIS + {created_nir} NIR image sets")
         return created_vis, created_nir
 
     except Exception as e:
-        logging.error(f"❌ Error creating TIFs: {e}", exc_info=True)
+        logging.error(f"❌ Error creating files: {e}", exc_info=True)
         return None
+
 
 
 
