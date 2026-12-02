@@ -1231,11 +1231,9 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                 if key.startswith("aruco_VIS_"):
                     is_vis = True
                     num_str = key.replace("aruco_VIS_", "")
-                    gray_tif_name = f"aruco_VIS_{num_str}_GRAY.tif"
                 elif key.startswith("aruco_NIR_"):
                     is_vis = False
                     num_str = key.replace("aruco_NIR_", "")
-                    gray_tif_name = f"aruco_NIR_{num_str}_GRAY.tif"
                 else:
                     logging.warning(f"Unknown key format: {key}")
                     continue
@@ -1267,26 +1265,57 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
 
                 logging.debug(f"{key}: Located 16 checkerboard squares")
 
-                # Load single grayscale TIF and extract values
-                band_path = aruco_folder / gray_tif_name
+                # Load per-band TIF and extract values for each band
+                band_results = {}
 
-                if not band_path.exists():
-                    logging.warning(f"Cannot find {gray_tif_name}")
-                    results[key] = {"error": f"File not found: {gray_tif_name}"}
-                    continue
+                if is_vis:
+                    # VIS: Extract from R, G, B bands
+                    for band_idx, band_name in enumerate(["R", "G", "B"]):
+                        band_tif_name = f"aruco_{num_str}_{band_name}.tif"
+                        band_path = aruco_folder / band_tif_name
 
-                band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
-                if band is None:
-                    logging.warning(f"Cannot read {gray_tif_name}")
-                    results[key] = {"error": "Cannot read grayscale TIF"}
-                    continue
+                        if not band_path.exists():
+                            logging.warning(f"Cannot find {band_tif_name}")
+                            continue
 
-                # Extract ArUco square values from grayscale image
-                square_values = extract_aruco_square_values(band, square_centers)
-                if square_values:
-                    results[key] = {"band_0": square_values}
+                        band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
+                        if band is None:
+                            logging.warning(f"Cannot read {band_tif_name}")
+                            continue
+
+                        # Extract ArUco square values from this band
+                        square_values = extract_aruco_square_values(band, square_centers)
+                        if square_values:
+                            band_results[f"band_{band_idx}"] = square_values
+                        else:
+                            logging.warning(f"{key} {band_name}: Extraction failed")
                 else:
-                    results[key] = {"error": "Extraction failed"}
+                    # NIR: Extract from NIR band only
+                    band_tif_name = f"aruco_{num_str}_NIR.tif"
+                    band_path = aruco_folder / band_tif_name
+
+                    if not band_path.exists():
+                        logging.warning(f"Cannot find {band_tif_name}")
+                        results[key] = {"error": f"File not found: {band_tif_name}"}
+                        continue
+
+                    band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
+                    if band is None:
+                        logging.warning(f"Cannot read {band_tif_name}")
+                        results[key] = {"error": "Cannot read NIR TIF"}
+                        continue
+
+                    # Extract ArUco square values from NIR band
+                    square_values = extract_aruco_square_values(band, square_centers)
+                    if square_values:
+                        band_results["band_3"] = square_values
+                    else:
+                        logging.warning(f"{key}: Extraction failed")
+
+                if band_results:
+                    results[key] = band_results
+                else:
+                    results[key] = {"error": "No band data extracted"}
 
             except Exception as e:
                 logging.warning(f"{key}: {e}")
