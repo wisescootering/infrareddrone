@@ -455,8 +455,9 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
 
                 logging.debug(f"  Quadruplet created: shape={quadruplet.shape}")
 
-                # Save TIF
-                output_name = f"aruco_{vis_filename.split('_')[1].split('.')[0]}.tif"
+                # Save TIF with name matching detection keys: aruco_0005.tif, aruco_0006.tif, etc.
+                vis_num = vis_filename.split('_')[1].split('.')[0]
+                output_name = f"aruco_{vis_num}.tif"
                 output_path = aruco_folder / output_name
 
                 if imwrite(str(output_path), quadruplet):
@@ -638,7 +639,7 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
 
                 if ids is None:
                     logging.warning(f"  No markers detected")
-                    results[f"VIS_{i:04d}"] = {"detected": False}
+                    results[f"aruco_{i:04d}.tif"] = {f"band_{b}": {"detected": False} for b in range(4)}
                     continue
 
                 # Find ID0
@@ -647,22 +648,23 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
                     if mid == 0:
                         corners_arr = corner.reshape((4, 2))
                         center = np.mean(corners_arr, axis=0)
-                        results[f"VIS_{i:04d}"] = {
+                        detection = {
                             "detected": True,
                             "center": center.tolist(),
                             "corners": corners_arr.tolist()
                         }
+                        results[f"aruco_{i:04d}.tif"] = {f"band_{b}": detection for b in range(4)}
                         logging.info(f"  ✓ ID0 detected at ({center[0]:.0f}, {center[1]:.0f})")
                         id0_found = True
                         break
 
                 if not id0_found:
                     logging.warning(f"  ID0 not found (found: {ids.flatten().tolist()})")
-                    results[f"VIS_{i:04d}"] = {"detected": False}
+                    results[f"aruco_{i:04d}.tif"] = {f"band_{b}": {"detected": False} for b in range(4)}
 
             except Exception as e:
                 logging.error(f"  ❌ Error: {e}")
-                results[f"VIS_{i:04d}"] = {"error": str(e)}
+                results[f"aruco_{i:04d}.tif"] = {f"band_{b}": {"error": str(e)} for b in range(4)}
                 continue
 
         logging.info(f"✓ Detection complete: {len(results)} images processed")
