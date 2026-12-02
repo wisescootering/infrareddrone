@@ -579,100 +579,93 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
 
 def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
     """
-    Detect ArUco ID0 in all TIF bands from quadruplets.
+    Detect ArUco ID0 using Aruco_Detection.pp3 JPEG (not TIF).
 
-    For each quadruplet TIF (4-band), detect ArUco ID0 and report
-    detection results per band for quality assessment.
-
-    Parameters:
-      mission_path: Path to mission
-
-    Returns:
-      Dict mapping TIF filename → detection results per band
+    Key: JPEG and TIF have SAME geometry (undistort, size).
+    Coordinates detected in JPEG map directly to TIF for radiometry.
     """
+    import subprocess
+    from config import require_tool, rawtherapee_environment
+
     mission_path = Path(mission_path)
 
     try:
         from image_io import imread
 
-        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
-        if not aruco_folder.exists():
-            logging.error(f"❌ ArUco folder not found: {aruco_folder}")
-            return {}
+        aerial_photo = mission_path / "AerialPhotography" / "VIS"
 
-        # ArUco detector
-        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_6X6_250)
-        detector = cv2.aruco.ArucoDetector(aruco_dict)
+        # Use DICT_4X4_50 (not DICT_6X6_250!)
+        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        detector = cv2.aruco.ArucoDetector(aruco_dict, cv2.aruco.DetectorParameters())
 
         results = {}
-        tif_files = sorted(aruco_folder.glob("aruco_*.tif"))
+        logging.info(f"🔍 Detecting ArUco ID0 in VIS images")
 
-        logging.info(f"🔍 Detecting ArUco ID0 in {len(tif_files)} quadruplets")
-
-        for idx, tif_path in enumerate(tif_files):
-            try:
-                logging.info(f"[{idx+1}/{len(tif_files)}] Reading {tif_path.name}...")
-
-                # Load 4-band TIF
-                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
-                if quadruplet is None:
-                    logging.error(f"  ❌ Cannot read: {tif_path.name}")
-                    continue
-
-                logging.debug(f"  TIF loaded: shape={quadruplet.shape}, dtype={quadruplet.dtype}")
-
-                band_results = {}
-                detected_count = 0
-
-                # Detect ID0 in each band
-                for band_idx in range(quadruplet.shape[2]):
-                    band = quadruplet[:, :, band_idx]
-
-                    logging.debug(f"  Band {band_idx}: min={band.min()}, max={band.max()}, "
-                                f"mean={band.mean():.1f}")
-
-                    # Normalize to uint8 for ArUco detection
-                    if band.dtype == np.uint16:
-                        band_uint8 = (band.astype(np.float32) / 256).astype(np.uint8)
-                    elif band.dtype == np.float32 or band.dtype == np.float64:
-                        band_uint8 = (np.clip(band, 0, 1) * 255).astype(np.uint8)
-                    else:
-                        band_uint8 = band.astype(np.uint8)
-
-                    logging.debug(f"  Band {band_idx} normalized: dtype={band_uint8.dtype}, "
-                                f"min={band_uint8.min()}, max={band_uint8.max()}")
-
-                    corners, ids, rejected = detector.detectMarkers(band_uint8)
-
-                    if ids is not None:
-                        # Find ID0
-                        id0_idx = np.where(ids == 0)[0]
-                        if len(id0_idx) > 0:
-                            id0_corners = corners[id0_idx[0]]
-                            # Compute center
-                            center = id0_corners[0].mean(axis=0)
-                            band_results[f"band_{band_idx}"] = {
-                                "detected": True,
-                                "center": center.tolist(),
-                                "corners": id0_corners[0].tolist()
-                            }
-                            detected_count += 1
-                            logging.info(f"  ✓ Band {band_idx}: ArUco ID0 detected at {center}")
-                        else:
-                            band_results[f"band_{band_idx}"] = {"detected": False}
-                            logging.debug(f"  Band {band_idx}: Detected {len(ids)} markers but no ID0")
-                    else:
-                        band_results[f"band_{band_idx}"] = {"detected": False}
-                        logging.debug(f"  Band {band_idx}: No markers detected")
-
-                results[tif_path.name] = band_results
-                logging.info(f"  Result: {detected_count}/4 bands detected ArUco ID0")
-
-            except Exception as e:
-                logging.error(f"  ❌ Error processing {tif_path.name}: {e}", exc_info=True)
+        # Process VIS files in synchro range
+        for i in range(5, 16):
+            vis_file = aerial_photo / f"VIS_{i:04d}.dng"
+            if not vis_file.exists():
                 continue
 
-        logging.info(f"✓ ArUco detection complete: {len(results)} quadruplets analyzed")
+            try:
+                logging.info(f"[{i-4}/11] Processing {vis_file.name}...")
+
+                # Load DNG with Aruco_Detection.pp3 profile
+                jpeg_path = vis_file.parent / (vis_file.stem + "_aruco.jpg")
+
+                if not jpeg_path.exists():
+                    # Generate with RawTherapee + Aruco_Detection.pp3
+                    profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
+                    cmd = [
+                        require_tool("RAWTHERAPEEPATH"),
+                        "-t",  # Thumbnail
+                        "-o", str(jpeg_path),
+                        "-j95",  # JPEG quality
+                        "-p", str(profile),
+                        "-c", str(vis_file)
+                    ]
+                    logging.debug(f"  Generating ArUco JPEG...")
+                    subprocess.call(cmd, env=rawtherapee_environment(None))
+
+                # Load JPEG
+                img = imread(str(jpeg_path), cv2.IMREAD_COLOR)
+                if img is None:
+                    logging.error(f"  ❌ Cannot load JPEG: {jpeg_path.name}")
+                    continue
+
+                # Detect ArUcos
+                corners, ids, _ = detector.detectMarkers(img)
+
+                if ids is None:
+                    logging.warning(f"  No markers detected")
+                    results[f"VIS_{i:04d}"] = {"detected": False}
+                    continue
+
+                # Find ID0
+                id0_found = False
+                for corner, mid in zip(corners, ids.flatten()):
+                    if mid == 0:
+                        corners_arr = corner.reshape((4, 2))
+                        center = np.mean(corners_arr, axis=0)
+                        results[f"VIS_{i:04d}"] = {
+                            "detected": True,
+                            "center": center.tolist(),
+                            "corners": corners_arr.tolist()
+                        }
+                        logging.info(f"  ✓ ID0 detected at ({center[0]:.0f}, {center[1]:.0f})")
+                        id0_found = True
+                        break
+
+                if not id0_found:
+                    logging.warning(f"  ID0 not found (found: {ids.flatten().tolist()})")
+                    results[f"VIS_{i:04d}"] = {"detected": False}
+
+            except Exception as e:
+                logging.error(f"  ❌ Error: {e}")
+                results[f"VIS_{i:04d}"] = {"error": str(e)}
+                continue
+
+        logging.info(f"✓ Detection complete: {len(results)} images processed")
         return results
 
     except Exception as e:
