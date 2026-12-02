@@ -14,7 +14,79 @@ import cv2
 import numpy as np
 
 
-def load_zhang_calibration(camera_name: str) -> Optional[Dict]:
+def locate_aruco_checkerboard_squares(corners: np.ndarray) -> np.ndarray:
+    """
+    Locate centers of 16 squares in a 4x4 ArUco checkerboard pattern.
+
+    Given 4 corner points of an ArUco marker, divides the rectangular region
+    into a 4x4 grid and returns the center point of each square.
+
+    Parameters:
+      corners: 4x2 array of corner points [[x0,y0], [x1,y1], [x2,y2], [x3,y3]]
+               in order: top-left, top-right, bottom-right, bottom-left (CV2 order)
+
+    Returns:
+      16x2 array of square center points in grid order (top-left to bottom-right)
+    """
+    if corners.shape != (4, 2):
+        logging.error(f"Expected 4x2 corners array, got {corners.shape}")
+        return None
+
+    # Normalize corners order if needed
+    corners = corners.reshape((4, 2)).astype(np.float32)
+
+    # Create a 4x4 grid of points by interpolating between corners
+    # Assuming corners are in CV2 order: top-left, top-right, bottom-right, bottom-left
+    top_left = corners[0]
+    top_right = corners[1]
+    bottom_right = corners[2]
+    bottom_left = corners[3]
+
+    # Create grid lines (5 lines each direction for 4x4 squares)
+    u_points = np.linspace(0, 1, 5)  # 5 points = 4 intervals
+    v_points = np.linspace(0, 1, 5)
+
+    squares_centers = []
+
+    # For each of the 4x4 squares
+    for i in range(4):
+        for j in range(4):
+            # Get corners of this square
+            u0, u1 = u_points[j], u_points[j + 1]
+            v0, v1 = v_points[i], v_points[i + 1]
+
+            # Bilinear interpolation for the 4 corners of the square
+            top_left_interp = (
+                (1 - u0) * (1 - v0) * top_left +
+                u0 * (1 - v0) * top_right +
+                u0 * v0 * bottom_right +
+                (1 - u0) * v0 * bottom_left
+            )
+            top_right_interp = (
+                (1 - u1) * (1 - v0) * top_left +
+                u1 * (1 - v0) * top_right +
+                u1 * v0 * bottom_right +
+                (1 - u1) * v0 * bottom_left
+            )
+            bottom_right_interp = (
+                (1 - u1) * (1 - v1) * top_left +
+                u1 * (1 - v1) * top_right +
+                u1 * v1 * bottom_right +
+                (1 - u1) * v1 * bottom_left
+            )
+            bottom_left_interp = (
+                (1 - u0) * (1 - v1) * top_left +
+                u0 * (1 - v1) * top_right +
+                u0 * v1 * bottom_right +
+                (1 - u0) * v1 * bottom_left
+            )
+
+            # Center of this square
+            center = (top_left_interp + top_right_interp + bottom_right_interp + bottom_left_interp) / 4.0
+            squares_centers.append(center)
+
+    return np.array(squares_centers, dtype=np.float32)
+
     """Load Zhang calibration parameters for camera.
 
     Parameters:
@@ -673,7 +745,79 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
         return {}
 
 
-def find_bib_square_centers(band: np.ndarray, bib_roi: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
+def extract_aruco_square_values(band: np.ndarray, square_centers: np.ndarray) -> Optional[Dict]:
+    """
+    Extract pixel values from ArUco checkerboard squares.
+
+    For each of 16 squares in the ArUco marker, samples pixels around the center
+    and classifies them as black or white based on intensity.
+
+    Parameters:
+      band: Single-band image (H x W) - uint16 or uint8
+      square_centers: 16x2 array of square center points
+
+    Returns:
+      Dict with extraction results (black/white statistics), or None if error
+    """
+    try:
+        if square_centers.shape[0] != 16:
+            logging.warning(f"Expected 16 square centers, got {square_centers.shape[0]}")
+            return None
+
+        # Extract pixel values at each square center
+        square_values = []
+        for cx, cy in square_centers:
+            x, y = int(cx), int(cy)
+            # Sample 5x5 neighborhood around center
+            x_start = max(0, x - 2)
+            x_end = min(band.shape[1], x + 3)
+            y_start = max(0, y - 2)
+            y_end = min(band.shape[0], y + 3)
+
+            sample = band[y_start:y_end, x_start:x_end]
+            if sample.size > 0:
+                mean_val = sample.mean()
+                square_values.append(float(mean_val))
+            else:
+                logging.warning(f"Empty sample at ({cx:.1f}, {cy:.1f})")
+                return None
+
+        if len(square_values) < 16:
+            logging.warning(f"Could not sample all 16 squares: got {len(square_values)}")
+            return None
+
+        # Classify into black and white by intensity
+        # For a checkerboard, half should be dark (black) and half bright (white)
+        square_values_sorted = sorted(enumerate(square_values), key=lambda x: x[1])
+
+        # Indices 0-7 are darkest (black), 8-15 are brightest (white)
+        black_indices = [idx for idx, _ in square_values_sorted[:8]]
+        white_indices = [idx for idx, _ in square_values_sorted[8:]]
+
+        black_vals = [square_values[i] for i in black_indices]
+        white_vals = [square_values[i] for i in white_indices]
+
+        result = {
+            "success": True,
+            "square_count": 16,
+            "square_values": square_values,
+            "black_indices": black_indices,
+            "white_indices": white_indices,
+            "black_mean": float(np.mean(black_vals)),
+            "white_mean": float(np.mean(white_vals)),
+            "black_std": float(np.std(black_vals)),
+            "white_std": float(np.std(white_vals)),
+        }
+
+        logging.info(f"ArUco squares: black={np.mean(black_vals):.1f}±{np.std(black_vals):.1f}, "
+                    f"white={np.mean(white_vals):.1f}±{np.std(white_vals):.1f}")
+
+        return result
+
+    except Exception as e:
+        logging.error(f"Error extracting ArUco square values: {e}")
+        return None
+
     """
     Locate centers of 4x4 black/white squares in bib calibration pattern.
 
@@ -795,14 +939,15 @@ def extract_bib_pixel_values(band: np.ndarray, bib_roi: Tuple[int, int, int, int
 
 def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dict[str, Dict]:
     """
-    Locate and extract bib calibration pattern from per-band TIFs.
+    Extract radiometric calibration from ArUco checkerboard squares.
 
-    For each detected ArUco ID0, estimate bib ROI and extract pixel values
-    from black/white squares in each band.
+    For each detected ArUco ID0, locates the 16 squares of the 4x4 checkerboard
+    and extracts black/white pixel values from each band.
 
     Parameters:
       mission_path: Path to mission
       aruco_detections: Results from detect_aruco_id0_in_quadruplets()
+                       Must include "corners" for each detection
 
     Returns:
       Dict mapping image_id → extraction results per band
@@ -816,31 +961,38 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
         results = {}
         band_names = ["R", "G", "B", "NIR"]
 
-        logging.info(f"Extracting bib values from {len(aruco_detections)} images")
+        logging.info(f"Extracting ArUco checkerboard values from {len(aruco_detections)} images")
 
         for image_id, detections in aruco_detections.items():
             try:
-                # Find ArUco center from detection
+                # Find ArUco corners and center from detection
+                aruco_corners = None
                 aruco_center = None
+
                 for band_key, band_result in detections.items():
                     if band_result.get("detected"):
+                        corners = band_result.get("corners")
                         center = band_result.get("center")
-                        if center:
+                        if corners and center:
+                            aruco_corners = np.array(corners, dtype=np.float32)
                             aruco_center = tuple(center)
                             break
 
-                if not aruco_center:
-                    logging.warning(f"{image_id}: No ArUco detected, skipping bib extraction")
+                if aruco_corners is None or aruco_center is None:
+                    logging.warning(f"{image_id}: No ArUco detected, skipping extraction")
                     results[image_id] = {"error": "No ArUco reference"}
                     continue
 
-                # Estimate bib ROI relative to ArUco center
-                # Bib typically below and to left of ArUco center
-                bib_x = max(0, int(aruco_center[0] - 150))
-                bib_y = max(0, int(aruco_center[1] + 80))
-                bib_roi = (bib_x, bib_y, 250, 250)
+                # Locate the 16 checkerboard squares from ArUco corners
+                square_centers = locate_aruco_checkerboard_squares(aruco_corners)
+                if square_centers is None or len(square_centers) != 16:
+                    logging.error(f"{image_id}: Failed to locate 16 checkerboard squares")
+                    results[image_id] = {"error": "Failed to locate checkerboard"}
+                    continue
 
-                # Extract bib values per band
+                logging.debug(f"{image_id}: Located 16 checkerboard squares")
+
+                # Extract values per band
                 band_results = {}
                 for band_idx, band_name in enumerate(band_names):
                     # Load single-band TIF
@@ -858,10 +1010,10 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                         band_results[f"band_{band_idx}"] = {"success": False, "error": "Cannot read"}
                         continue
 
-                    # Extract bib values from this band
-                    bib_values = extract_bib_pixel_values(band, bib_roi, aruco_center)
-                    if bib_values:
-                        band_results[f"band_{band_idx}"] = bib_values
+                    # Extract ArUco square values from this band
+                    square_values = extract_aruco_square_values(band, square_centers)
+                    if square_values:
+                        band_results[f"band_{band_idx}"] = square_values
                     else:
                         band_results[f"band_{band_idx}"] = {"success": False, "error": "Extraction failed"}
 
@@ -872,11 +1024,11 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                 results[image_id] = {"error": str(e)}
                 continue
 
-        logging.info(f"Bib extraction complete: {len(results)} images processed")
+        logging.info(f"Checkerboard extraction complete: {len(results)} images processed")
         return results
 
     except Exception as e:
-        logging.error(f"Error locating bib: {e}")
+        logging.error(f"Error extracting checkerboard values: {e}")
         return {}
 
 
