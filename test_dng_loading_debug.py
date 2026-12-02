@@ -54,12 +54,23 @@ print(f"VIS loaded: {vis_data is not None and vis_data.size > 0}")
 if vis_data is not None and vis_data.size > 0:
     print(f"  Shape: {vis_data.shape}, dtype: {vis_data.dtype}")
     print(f"  Min: {vis_data.min()}, Max: {vis_data.max()}, Mean: {vis_data.mean():.1f}")
+    print(f"  Data range usage: {100*vis_data.max()/65535:.1f}% of uint16")
 
-print(f"NIR loaded: {nir_data is not None and nir_data.size > 0}")
+print(f"\nNIR loaded: {nir_data is not None and nir_data.size > 0}")
 if nir_data is not None and nir_data.size > 0:
     print(f"  Shape: {nir_data.shape}, dtype: {nir_data.dtype}")
     print(f"  Min: {nir_data.min()}, Max: {nir_data.max()}, Mean: {nir_data.mean():.1f}")
+    print(f"  Data range usage: {100*nir_data.max()/65535:.1f}% of uint16")
+
+    if nir_data.max() < 10000:
+        print(f"\n  ⚠️  WARNING: NIR data is COMPRESSED/LIMITED!")
+        print(f"  Max value {nir_data.max()} is only {100*nir_data.max()/65535:.1f}% of uint16 range")
+        print(f"  This is why the image appears BLACK - data is using 0-{nir_data.max()}")
+        print(f"  instead of the full 0-65535 range.")
+        print(f"\n  SOLUTION: rawpy may not be reading SJCam format correctly.")
+        print(f"  Try using RawTherapee instead (it handles non-Adobe DNG).")
 else:
     print("  ❌ NIR DATA IS EMPTY OR INVALID - THIS IS THE PROBLEM!")
 
 print("\n" + "=" * 70)
+
