@@ -1048,29 +1048,29 @@ class DialogSynchroAruco(QDialog):
         try:
             from aruco_calibration import run_phase_3_3_pipeline
 
-            # Reset progress bar for Phase 3.3 (radiometric calibration)
+            # Reset progress bar for radiometric calibration (indeterminate mode)
             self.progress_bar.setRange(0, 0)  # Indeterminate mode (spinner)
-            self.progress_label.setText("Phase 3.3: Radiometric calibration in progress...")
+            self.progress_label.setText("Radiometric calibration: Extracting ArUco references...")
 
             def phase33_progress(message: str, percent=None):
-                """Callback to display Phase 3.3 progress."""
+                """Callback to display radiometric calibration progress."""
                 self._log(message)
                 # Note: percent values are ignored for indeterminate progress bar
 
             pipeline_result = run_phase_3_3_pipeline(Path(self.folderMissionPath), phase33_progress)
 
-            # Return to determinate mode after Phase 3.3
+            # Return to determinate mode after radiometric calibration
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
 
             if pipeline_result:
                 created = pipeline_result.get("created_quadruplets", 0)
-                self._log(f"✓ Phase 3.3: Pipeline complete - {created} quadruplets processed")
+                self._log(f"✓ Radiometric calibration complete - {created} quadruplets processed")
                 self._log("✓ Results saved to Synchro/aruco_calibration_results/")
             else:
-                self._log("❌ Phase 3.3: Pipeline failed or returned no results")
+                self._log("❌ Radiometric calibration failed or returned no results")
         except Exception as e:
-            self._log(f"❌ Phase 3.3: Pipeline failed: {e}")
+            self._log(f"❌ Radiometric calibration failed: {e}")
             import traceback
             self._log(traceback.format_exc())
             # Return to determinate mode on error
