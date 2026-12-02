@@ -1412,7 +1412,8 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
         progress("=" * 60, 100)
 
         return {
-            "created_quadruplets": created,
+            "created_vis": created_vis,
+            "created_nir": created_nir,
             "aruco_detections": aruco_detections,
             "bib_extractions": bib_extractions,
             "radiometric_calibration": calibration
