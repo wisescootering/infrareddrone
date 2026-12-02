@@ -389,13 +389,16 @@ def _fallback_identify_synchro_images(mission_path: Path) -> Dict[str, str]:
 
 def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
     """
-    Create TIF quadruplets from VIS images ONLY (simplified for now).
+    Create separate single-band TIFF files from VIS images.
+
+    For each synchro image, creates 4 single-band TIFs: _R.tif, _G.tif, _B.tif, _NIR.tif
+    (For now, NIR = VIS duplicate; to be replaced with actual NIR later)
 
     Parameters:
       mission_path: Path to mission
 
     Returns:
-      Number of quadruplets created, or None if error
+      Number of image sets created, or None if error
     """
     mission_path = Path(mission_path)
 
@@ -421,10 +424,11 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         aruco_folder.mkdir(parents=True, exist_ok=True)
 
-        logging.info(f"Creating TIF quadruplets from VIS only (NIR skipped for now)")
+        logging.info(f"Creating per-band TIF files from VIS (NIR skipped for now)")
 
         created_count = 0
         aerial_photo = mission_path / "AerialPhotography"
+        band_names = ["R", "G", "B", "NIR"]
 
         for idx, (vis_filename, nir_filename) in enumerate(synchro_pairs.items()):
             try:
@@ -444,33 +448,30 @@ def create_aruco_quadruplets(mission_path: Path) -> Optional[int]:
                 # Undistort
                 vis_undist = undistort_image(vis_raw, cal_dji)
 
-                # Create TIF with VIS only (all 4 bands same = grayscale representation)
-                # For now, all bands are VIS data (no NIR)
-                quadruplet = np.stack([
-                    vis_undist,  # R
-                    vis_undist,  # G
-                    vis_undist,  # B
-                    vis_undist   # NIR placeholder (same as VIS for now)
-                ], axis=-1).astype(np.uint16)
-
-                logging.debug(f"  Quadruplet created: shape={quadruplet.shape}")
-
-                # Save TIF with name matching detection keys: aruco_0005.tif, aruco_0006.tif, etc.
+                # Save as 4 separate single-band TIFs (R, G, B, NIR)
+                # For now, all bands = VIS data
                 vis_num = vis_filename.split('_')[1].split('.')[0]
-                output_name = f"aruco_{vis_num}.tif"
-                output_path = aruco_folder / output_name
+                bands_created = 0
 
-                if imwrite(str(output_path), quadruplet):
-                    logging.info(f"  ✓ Created: {output_name}")
+                for band_idx, band_name in enumerate(band_names):
+                    output_name = f"aruco_{vis_num}_{band_name}.tif"
+                    output_path = aruco_folder / output_name
+
+                    if imwrite(str(output_path), vis_undist):
+                        logging.debug(f"  ✓ Created: {output_name}")
+                        bands_created += 1
+                    else:
+                        logging.error(f"  ❌ Failed to write: {output_path}")
+
+                if bands_created == 4:
                     created_count += 1
-                else:
-                    logging.error(f"  ❌ Failed to write: {output_path}")
+                    logging.info(f"  ✓ All 4 bands created for image {vis_num}")
 
             except Exception as e:
                 logging.error(f"  ❌ Error: {e}", exc_info=True)
                 continue
 
-        logging.info(f"✓ Created {created_count} quadruplets (VIS only)")
+        logging.info(f"✓ Created {created_count} image sets ({created_count * 4} files total)")
         return created_count
 
     except Exception as e:
@@ -482,8 +483,8 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
     """
     Save diagnostic images with detected ArUcos drawn.
 
-    For each quadruplet, creates control images showing ArUco ID0 detection
-    per band, similar to Check_ARUCO folder. Draws red borders around detected regions.
+    For each per-band TIF, creates diagnostic images showing ArUco ID0 detection.
+    Draws red borders around detected regions.
 
     Parameters:
       mission_path: Path to mission
@@ -500,24 +501,26 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
 
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         saved_count = 0
+        band_names = ["R", "G", "B", "NIR"]
 
         logging.info(f"Creating diagnostic images in {check_aruco_folder}")
 
-        for tif_name, detections in aruco_detections.items():
+        for image_id, detections in aruco_detections.items():
             try:
-                # Load quadruplet
-                tif_path = aruco_folder / tif_name
-                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
-                if quadruplet is None:
-                    logging.warning(f"Cannot read {tif_name} for diagnostics")
-                    continue
+                # For each band, load per-band TIF and draw detection
+                for band_idx, band_name in enumerate(band_names):
+                    # Load single-band TIF: aruco_0005_R.tif, etc.
+                    band_tif_name = f"{image_id}_{band_name}.tif"
+                    band_path = aruco_folder / band_tif_name
 
-                # Extract base name
-                base_name = tif_name.replace("aruco_", "").replace(".tif", "")
+                    if not band_path.exists():
+                        logging.warning(f"Cannot find {band_tif_name}")
+                        continue
 
-                # Save per-band diagnostic images
-                for band_idx in range(quadruplet.shape[2]):
-                    band = quadruplet[:, :, band_idx]
+                    band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
+                    if band is None:
+                        logging.warning(f"Cannot read {band_tif_name}")
+                        continue
 
                     # Normalize to uint8 for display
                     if band.dtype == np.uint16:
@@ -529,10 +532,10 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                     band_color = cv2.cvtColor(band_disp, cv2.COLOR_GRAY2BGR)
 
                     # Draw ArUco if detected
-                    band_name = f"band_{band_idx}"
-                    if band_name in detections and detections[band_name].get("detected"):
-                        center = detections[band_name].get("center")
-                        corners = detections[band_name].get("corners")
+                    band_key = f"band_{band_idx}"
+                    if band_key in detections and detections[band_key].get("detected"):
+                        center = detections[band_key].get("center")
+                        corners = detections[band_key].get("corners")
 
                         if center and corners:
                             # Draw center with red circle
@@ -552,12 +555,7 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
 
                     # Save diagnostic image
-                    if band_idx < 3:
-                        band_name_str = ["R", "G", "B"][band_idx]
-                    else:
-                        band_name_str = "NIR"
-
-                    output_name = f"VIS_{base_name}_{band_name_str}_aruco.jpg"
+                    output_name = f"VIS_{image_id.replace('aruco_', '')}_{band_name}_aruco.jpg"
                     output_path = check_aruco_folder / output_name
 
                     if imwrite(str(output_path), band_color):
@@ -567,7 +565,7 @@ def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> 
                         logging.warning(f"Failed to save: {output_path}")
 
             except Exception as e:
-                logging.warning(f"Error creating diagnostic for {tif_name}: {e}")
+                logging.warning(f"Error creating diagnostic for {image_id}: {e}")
                 continue
 
         logging.info(f"✓ Diagnostic images saved: {saved_count}")
@@ -639,7 +637,7 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
 
                 if ids is None:
                     logging.warning(f"  No markers detected")
-                    results[f"aruco_{i:04d}.tif"] = {f"band_{b}": {"detected": False} for b in range(4)}
+                    results[f"aruco_{i:04d}"] = {f"band_{b}": {"detected": False} for b in range(4)}
                     continue
 
                 # Find ID0
@@ -653,18 +651,18 @@ def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
                             "center": center.tolist(),
                             "corners": corners_arr.tolist()
                         }
-                        results[f"aruco_{i:04d}.tif"] = {f"band_{b}": detection for b in range(4)}
+                        results[f"aruco_{i:04d}"] = {f"band_{b}": detection for b in range(4)}
                         logging.info(f"  ✓ ID0 detected at ({center[0]:.0f}, {center[1]:.0f})")
                         id0_found = True
                         break
 
                 if not id0_found:
                     logging.warning(f"  ID0 not found (found: {ids.flatten().tolist()})")
-                    results[f"aruco_{i:04d}.tif"] = {f"band_{b}": {"detected": False} for b in range(4)}
+                    results[f"aruco_{i:04d}"] = {f"band_{b}": {"detected": False} for b in range(4)}
 
             except Exception as e:
                 logging.error(f"  ❌ Error: {e}")
-                results[f"aruco_{i:04d}.tif"] = {f"band_{b}": {"error": str(e)} for b in range(4)}
+                results[f"aruco_{i:04d}"] = {f"band_{b}": {"error": str(e)} for b in range(4)}
                 continue
 
         logging.info(f"✓ Detection complete: {len(results)} images processed")
@@ -734,64 +732,61 @@ def find_bib_square_centers(band: np.ndarray, bib_roi: Tuple[int, int, int, int]
         return None
 
 
-def extract_bib_pixel_values(quadruplet: np.ndarray, bib_roi: Tuple[int, int, int, int],
+def extract_bib_pixel_values(band: np.ndarray, bib_roi: Tuple[int, int, int, int],
                             aruco_center: Tuple[float, float]) -> Optional[Dict]:
     """
-    Extract pixel values from bib calibration pattern.
+    Extract pixel values from bib calibration pattern in a single band.
 
-    For each of 4 bands, locate 4x4 bib pattern and extract mean pixel values
-    from black and white squares.
+    Locate 4x4 bib pattern and extract mean pixel values from black and white squares.
 
     Parameters:
-      quadruplet: 4-band image (H x W x 4)
+      band: Single-band image (H x W) - uint16 or uint8
       bib_roi: (x, y, w, h) region of interest
       aruco_center: (cx, cy) center of ArUco ID0 for reference
 
     Returns:
-      Dict with per-band extraction results, or None if error
+      Dict with extraction results for the band, or None if error
     """
     try:
-        results = {}
+        # Find bib square centers in this band
+        centers = find_bib_square_centers(band, bib_roi)
+        if centers is None:
+            logging.warning(f"Could not locate bib squares in ROI {bib_roi}")
+            return None
 
-        for band_idx in range(4):
-            band = quadruplet[:, :, band_idx]
+        # Extract pixel values at each square center
+        square_values = []
+        for cx, cy in centers:
+            # Sample 3x3 neighborhood around center
+            x, y = int(cx), int(cy)
+            sample = band[max(0, y-1):min(band.shape[0], y+2),
+                         max(0, x-1):min(band.shape[1], x+2)]
+            if sample.size > 0:
+                mean_val = sample.mean()
+                square_values.append(float(mean_val))
 
-            # Find bib square centers in this band
-            centers = find_bib_square_centers(band, bib_roi)
-            if centers is None:
-                logging.warning(f"Band {band_idx}: Could not locate bib squares")
-                results[f"band_{band_idx}"] = {"success": False}
-                continue
+        if len(square_values) < 16:
+            logging.warning(f"Found only {len(square_values)} square values, expected 16")
+            return None
 
-            # Extract pixel values at each square center
-            square_values = []
-            for cx, cy in centers:
-                # Sample 3x3 neighborhood around center
-                x, y = int(cx), int(cy)
-                sample = band[max(0, y-1):min(band.shape[0], y+2),
-                             max(0, x-1):min(band.shape[1], x+2)]
-                if sample.size > 0:
-                    mean_val = sample.mean()
-                    square_values.append(float(mean_val))
+        # Compute black/white statistics
+        square_values.sort()
+        black_squares = square_values[:8]  # Darker 8
+        white_squares = square_values[8:]  # Lighter 8
 
-            # Compute black/white statistics
-            square_values.sort()
-            black_squares = square_values[:8]  # Darker 8
-            white_squares = square_values[8:]  # Lighter 8
+        result = {
+            "success": True,
+            "centers": centers.tolist(),
+            "black_mean": float(np.mean(black_squares)),
+            "white_mean": float(np.mean(white_squares)),
+            "black_std": float(np.std(black_squares)),
+            "white_std": float(np.std(white_squares)),
+        }
 
-            results[f"band_{band_idx}"] = {
-                "success": True,
-                "centers": centers.tolist(),
-                "black_mean": float(np.mean(black_squares)),
-                "white_mean": float(np.mean(white_squares)),
-                "black_std": float(np.std(black_squares)),
-                "white_std": float(np.std(white_squares)),
-            }
+        logging.info(f"Bib extraction: black={np.mean(black_squares):.1f}, "
+                    f"white={np.mean(white_squares):.1f}")
 
-            logging.info(f"Band {band_idx}: black={np.mean(black_squares):.1f}, "
-                        f"white={np.mean(white_squares):.1f}")
-
-        return results
+        return result
 
     except Exception as e:
         logging.error(f"Error extracting bib values: {e}")
@@ -800,17 +795,17 @@ def extract_bib_pixel_values(quadruplet: np.ndarray, bib_roi: Tuple[int, int, in
 
 def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dict[str, Dict]:
     """
-    Locate and extract bib calibration pattern from quadruplets.
+    Locate and extract bib calibration pattern from per-band TIFs.
 
     For each detected ArUco ID0, estimate bib ROI and extract pixel values
-    from black/white squares.
+    from black/white squares in each band.
 
     Parameters:
       mission_path: Path to mission
       aruco_detections: Results from detect_aruco_id0_in_quadruplets()
 
     Returns:
-      Dict mapping TIF filename → extraction results per band
+      Dict mapping image_id → extraction results per band
     """
     mission_path = Path(mission_path)
 
@@ -819,14 +814,15 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
 
         aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
         results = {}
+        band_names = ["R", "G", "B", "NIR"]
 
-        logging.info(f"Extracting bib values from {len(aruco_detections)} quadruplets")
+        logging.info(f"Extracting bib values from {len(aruco_detections)} images")
 
-        for tif_name, detections in aruco_detections.items():
+        for image_id, detections in aruco_detections.items():
             try:
-                # Find a band with successful ArUco detection to estimate bib ROI
+                # Find ArUco center from detection
                 aruco_center = None
-                for band_name, band_result in detections.items():
+                for band_key, band_result in detections.items():
                     if band_result.get("detected"):
                         center = band_result.get("center")
                         if center:
@@ -834,34 +830,49 @@ def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dic
                             break
 
                 if not aruco_center:
-                    logging.warning(f"{tif_name}: No ArUco detected, skipping bib extraction")
-                    results[tif_name] = {"error": "No ArUco reference"}
+                    logging.warning(f"{image_id}: No ArUco detected, skipping bib extraction")
+                    results[image_id] = {"error": "No ArUco reference"}
                     continue
 
                 # Estimate bib ROI relative to ArUco center
-                # Bib is typically 50-100 pixels below ArUco
-                bib_x = max(0, int(aruco_center[0] - 100))
-                bib_y = max(0, int(aruco_center[1] + 50))
-                bib_roi = (bib_x, bib_y, 200, 200)
+                # Bib typically below and to left of ArUco center
+                bib_x = max(0, int(aruco_center[0] - 150))
+                bib_y = max(0, int(aruco_center[1] + 80))
+                bib_roi = (bib_x, bib_y, 250, 250)
 
-                # Load quadruplet
-                tif_path = aruco_folder / tif_name
-                quadruplet = imread(str(tif_path), cv2.IMREAD_UNCHANGED)
-                if quadruplet is None:
-                    logging.warning(f"Cannot read: {tif_name}")
-                    results[tif_name] = {"error": "Cannot read TIF"}
-                    continue
+                # Extract bib values per band
+                band_results = {}
+                for band_idx, band_name in enumerate(band_names):
+                    # Load single-band TIF
+                    band_tif_name = f"{image_id}_{band_name}.tif"
+                    band_path = aruco_folder / band_tif_name
 
-                # Extract bib values
-                bib_results = extract_bib_pixel_values(quadruplet, bib_roi, aruco_center)
-                results[tif_name] = bib_results or {"error": "Extraction failed"}
+                    if not band_path.exists():
+                        logging.warning(f"Cannot find {band_tif_name}")
+                        band_results[f"band_{band_idx}"] = {"success": False, "error": "File not found"}
+                        continue
+
+                    band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
+                    if band is None:
+                        logging.warning(f"Cannot read {band_tif_name}")
+                        band_results[f"band_{band_idx}"] = {"success": False, "error": "Cannot read"}
+                        continue
+
+                    # Extract bib values from this band
+                    bib_values = extract_bib_pixel_values(band, bib_roi, aruco_center)
+                    if bib_values:
+                        band_results[f"band_{band_idx}"] = bib_values
+                    else:
+                        band_results[f"band_{band_idx}"] = {"success": False, "error": "Extraction failed"}
+
+                results[image_id] = band_results
 
             except Exception as e:
-                logging.warning(f"{tif_name}: {e}")
-                results[tif_name] = {"error": str(e)}
+                logging.warning(f"{image_id}: {e}")
+                results[image_id] = {"error": str(e)}
                 continue
 
-        logging.info(f"Bib extraction complete: {len(results)} quadruplets processed")
+        logging.info(f"Bib extraction complete: {len(results)} images processed")
         return results
 
     except Exception as e:
