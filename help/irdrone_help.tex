@@ -820,6 +820,7 @@ Le Step~3 se déroule en trois phases successives, enchaînées automatiquement 
   \item \emph{Calcul du décalage temporel} (bouton \bouton{Compute time alignment}) : on cherche le décalage $\Delta t$ qui fait coïncider les deux séries d'angles (§\ref{btn:step3_time_shift}) ;
   \item \emph{Appariement} (bouton \bouton{Pair VIS / NIR images}) : on associe à chaque image VIS les images NIR les plus proches dans le temps (§\ref{btn:step3_pairing}).
 \end{enumerate}
+Une fois les images appariées, l'étape enchaîne encore, sans bouton, la détection radiométrique (§\ref{btn:step3_radiometry}) : elle mesure sur la mire les valeurs de pixels qui serviront à convertir les images en réflectance.
 
 \subsection{Enchaînement automatique}\label{sec:step3_chained}
 L'étape~3 ne démarre jamais seule : qu'elle soit ouverte depuis l'étape~2 (\bouton{Continue with synchronisation}) ou depuis la fenêtre principale, le bouton \bouton{Synchronise the cameras} (bleu foncé, au-dessus de la barre de progression) enchaîne les trois phases (§\ref{btn:step3_run}). Une ligne d'avancement montre la phase en cours et son résultat : nombre de mires vues, décalage, nombre de paires (figure~\ref{fig:step3_chained}). Une seule question est posée, après l'alignement des horloges (§\ref{btn:step3_overlap}).
@@ -979,6 +980,90 @@ Ce bouton est actif une fois le décalage temporel connu (calculé ou saisi à l
   \item Le résultat est enregistré dans le fichier \texttt{AerialPhotography\textbackslash shoot\_points.json}, utilisé par les étapes suivantes. Le journal indique le nombre de couples créés.
 \end{enumerate}
 Un même fichier NIR peut être utilisé pour plusieurs images VIS (par exemple si la fréquence de prise de vue NIR est plus élevée) et aucun écart temporel maximal n'est imposé : la qualité de l'appariement dépend donc de celle de la synchronisation.
+
+\section{Détection radiométrique (après l'appariement)}\label{btn:step3_radiometry}
+Dès que l'appariement est terminé, l'étape~3 enchaîne \emph{automatiquement} une dernière opération, sans bouton : la \emph{détection radiométrique} (nommée \og phase~3.3 \fg~dans le code). Pendant son déroulement, la barre de progression tourne en continu et la ligne d'avancement indique \og Radiometric detection \fg. Quand elle est finie, le bouton \bouton{Continue with image processing} apparaît (§\ref{btn:step3_continue}).
+
+\subsection*{À quoi sert-elle ?}
+Les valeurs des pixels d'une image dépendent de l'éclairement, de la caméra, du réglage d'exposition et du développement de l'image. Pour comparer les bandes entre elles (et plus tard calculer un NDVI cohérent), il faut relier la valeur d'un pixel à une \emph{réflectance} (la part de lumière renvoyée par la surface, entre 0 et 1). La mire ArUco mobile de la synchronisation sert de cible de calibration : ses carrés sont les uns noirs, les autres blancs, et leur réflectance est connue. En mesurant la valeur des pixels sur ces carrés, on construit pour chaque bande une \emph{droite radiométrique} $Y = aX + b$ qui convertit une valeur de pixel $X$ en réflectance $Y$.
+
+\subsection*{Les images utilisées}
+Ce sont les images de la phase de synchronisation retenues à l'étape~2 (fenêtres \og VIS sync \fg~et \og NIR sync \fg~de \texttt{FlightAnalytics\textbackslash flight\_timeline.json}), traitées indépendamment pour le visible et pour l'infrarouge. Dans la mission d'essai de Labout, ce sont 13 images VIS (n\textsuperscript{os} 4 à 16) et 11 images NIR (n\textsuperscript{os} 56 à 66). Sur chacune, la mire mobile (identifiant~0) est vue de dessus, en rotation sur son plateau, entourée des quatre mires fixes.
+
+\subsection*{Ce que fait le logiciel pour chaque image}
+\begin{enumerate}
+  \item \textbf{Développement.} Chaque DNG est développé par RawTherapee avec le profil \texttt{Aruco\_Detection.pp3} (contraste renforcé pour la détection), ce qui donne un JPEG 8~bits. Le VIS fournit trois bandes, R, G et B ; la caméra NIR étant monochrome, sa bande est lue dans le canal bleu du JPEG.
+  \item \textbf{Détection de la mire~0.} OpenCV (dictionnaire \texttt{DICT\_4X4\_50}) cherche l'identifiant~0 dans ce JPEG ; il travaille en niveaux de gris, pour le VIS comme pour le NIR. On retient les quatre coins du marqueur. Si la mire n'est pas trouvée, l'image est ignorée (signalée \og NO DETECTION \fg~sur l'image de contrôle).
+  \item \textbf{Localisation des 16 carrés.} Un marqueur 4$\times$4 est une grille de $6\times 6$ cases : une bordure noire d'une case, puis $4\times 4 = 16$ cases de données au centre. À partir des quatre coins détectés, le logiciel découpe le quadrilatère en $6\times 6$ cases (interpolation bilinéaire, donc valable même si la mire est vue de biais ou tournée) et calcule le centre des 16 cases centrales. Le marqueur~0 compte exactement 8 cases blanches et 8 cases noires.
+  \item \textbf{Mesure.} Dans chaque bande, la valeur d'un carré est la moyenne d'un petit voisinage de $5\times 5$ pixels autour de son centre. Les 8 carrés les plus sombres sont classés \og noirs \fg, les 8 plus clairs \og blancs \fg. Chaque image donne ainsi, pour chaque bande, une valeur moyenne du noir et une valeur moyenne du blanc.
+\end{enumerate}
+
+\subsection*{Images de contrôle}
+Une image de contrôle par image est enregistrée dans \texttt{Synchro\textbackslash radiometric\_check} (\texttt{VIS\_NNNN\_radiometric.jpg}, \texttt{NIR\_NNNN\_radiometric.jpg}). On y voit la bande R pour le VIS et la bande NIR pour l'infrarouge, en niveaux de gris, avec :
+\begin{itemize}
+  \item le \textbf{cadre rouge} : le contour du marqueur~0 détecté ;
+  \item la \textbf{cible rouge} (cercle et croix) : son centre ;
+  \item les \textbf{16 petites croix bleu clair} : les points où les valeurs de pixels sont mesurées.
+\end{itemize}
+Les 16 croix doivent tomber au milieu des cases, une sur chaque case blanche ou noire. Si le cadre est décalé ou si les croix sont sur des bords de cases, la mesure n'est pas fiable : c'est le contrôle à faire avant de se fier à la droite.
+
+\figureIRD[fig:radio_check_vis]{Step3_radiometric_VIS_full.jpg}{Image de contrôle VIS (\texttt{VIS\_0009\_radiometric.jpg}, bande R). La mire mobile (cadre rouge) est entourée des quatre mires fixes.}{0.8}
+
+\figureIRD[fig:radio_check_vis_zoom]{Step3_radiometric_VIS_zoom.jpg}{Détail de la mire mobile en VIS : cadre rouge, centre (cible rouge) et les 16 points de mesure (croix bleu clair).}{0.55}
+
+\figureIRD[fig:radio_check_nir]{Step3_radiometric_NIR_full.jpg}{Image de contrôle NIR (\texttt{NIR\_0060\_radiometric.jpg}). La forte distorsion de l'objectif est visible : l'image n'est pas redressée.}{0.8}
+
+\figureIRD[fig:radio_check_nir_zoom]{Step3_radiometric_NIR_zoom.jpg}{Détail de la mire mobile en NIR.}{0.5}
+
+\subsection*{Comment la droite est construite}
+Le calcul est fait séparément pour chacune des quatre bandes (\texttt{band\_0} = R, \texttt{band\_1} = G, \texttt{band\_2} = B, \texttt{band\_3} = NIR).
+\begin{enumerate}
+  \item \textbf{Moyenne sur les images.} Pour chaque bande, on moyenne sur toutes les images de synchronisation où la mire a été détectée la valeur du noir et la valeur du blanc mesurées ci-dessus. On obtient $x_{noir}$ et $x_{blanc}$ (en unités de pixel, 0 à 65\,535), et leurs écarts-types $\sigma_{noir}$ et $\sigma_{blanc}$ d'une image à l'autre. Le nombre d'images utilisées est enregistré (\texttt{num\_samples}).
+  \item \textbf{Réflectances de référence.} Les réflectances vraies du noir et du blanc de la mire sont définies dans le fichier de configuration \texttt{config.py} :
+  \begin{center}
+  \begin{tabular}{lcc}
+    & noir & blanc \\ \hline
+    Visible (R, G, B) & 0,04 & 0,95 \\
+    Infrarouge (NIR) & 0,06 & 0,92 \\
+  \end{tabular}
+  \end{center}
+  (constantes \texttt{ARUCO\_BLACK\_REFLECTANCE\_*} et \texttt{ARUCO\_WHITE\_REFLECTANCE\_*}, avec le suffixe \texttt{\_VIS} ou \texttt{\_NIR}). Ces valeurs sont celles d'une mire imprimée au laser (papier blanc, toner noir). Elles sont à remplacer par les valeurs mesurées quand la mire sera peinte (blanc de titane, noir de carbone) : il suffit alors de modifier le fichier de configuration.
+  \item \textbf{La droite.} Elle passe par les deux points moyens $(x_{noir},\ r_{noir})$ et $(x_{blanc},\ r_{blanc})$ :
+  \begin{equation}
+    Y = aX + b, \qquad a = \frac{r_{blanc} - r_{noir}}{x_{blanc} - x_{noir}}, \qquad b = r_{noir} - a\,x_{noir}.
+  \end{equation}
+  C'est la droite exacte par ces deux points, \emph{et non un ajustement aux moindres carrés} sur l'ensemble des mesures. Si le noir et le blanc sont distants de moins d'une unité de pixel, la bande est écartée (\og White/black too close \fg).
+  \item \textbf{Dispersion.} Elle exprime, en unité de réflectance, l'incertitude liée à la variation des mesures d'une image à l'autre :
+  \begin{equation}
+    \sigma_Y = a\,\sqrt{\frac{\sigma_{noir}^2 + \sigma_{blanc}^2}{2}}.
+  \end{equation}
+  Plus elle est faible, plus les images de synchronisation donnent des mesures cohérentes. Dans l'essai de Labout elle vaut de 0,004 (NIR) à 0,012 (R), soit moins de 1,2~\% de réflectance.
+\end{enumerate}
+
+\subsection*{Fichiers produits}
+Ils sont écrits dans \texttt{Synchro\textbackslash aruco\_calibration\_results} :
+\begin{itemize}
+  \item \texttt{radiometric\_line.json} : le résultat utile, les quatre droites ;
+  \item \texttt{phase\_3\_3\_results.json} : le détail (détections, valeurs des 16 carrés de chaque image, moyennes par bande), pour comprendre ou vérifier un résultat.
+\end{itemize}
+Les images développées pour la mesure sont dans \texttt{Synchro\textbackslash aruco\_quadruplets}. Pour chaque bande, \texttt{radiometric\_line.json} contient :
+\begin{description}
+  \item[\texttt{a}, \texttt{b}] les coefficients de $Y = aX + b$ ;
+  \item[\texttt{disperstion}] la dispersion $\sigma_Y$ (l'orthographe de ce nom est celle du fichier) ;
+  \item[\texttt{x\_black}, \texttt{x\_white}] les valeurs moyennes mesurées du noir et du blanc ;
+  \item[\texttt{ref\_black}, \texttt{ref\_white}] les réflectances de référence utilisées ;
+  \item[\texttt{num\_samples}] le nombre d'images utilisées ;
+  \item[\texttt{success}] \texttt{true} si la droite a pu être calculée (sinon un champ \texttt{error} le dit).
+\end{description}
+Exemple (bande G, mission d'essai) : $a = 1{,}834\times 10^{-5}$, $b = -0{,}2518$, donc un pixel de valeur 40\,000 correspond à une réflectance $Y = 0{,}48$.
+
+\subsection*{Limites de l'état actuel}
+\begin{itemize}
+  \item \textbf{Les valeurs viennent d'un JPEG 8~bits, pas d'un TIF linéaire.} Les fichiers \texttt{aruco\_NNNN\_*.tif} sont des TIF 16~bits, mais leur contenu est le JPEG 8~bits multiplié par 257 : ils n'ont que 256 niveaux et conservent la courbe de tons du développement (non linéaire). La mesure sur des TIF 16~bits linéaires, de même géométrie que le JPEG, est prévue mais n'est pas encore en place.
+  \item \textbf{Saturation du blanc en VIS.} Pour les trois bandes visibles, la valeur moyenne du blanc est 65\,535 : les carrés blancs sont saturés sur les JPEG. La droite VIS est alors ancrée sur une valeur écrêtée ; sa pente, donc la réflectance des pixels clairs, est peu fiable. Elle n'est pas affectée en NIR (blanc mesuré à 49\,076 dans l'essai).
+  \item \textbf{Pas de correction de distorsion.} La détection et la mesure se font sur les images telles que développées, sans redressement de l'objectif (la correction de distorsion de la calibration de la caméra n'est pas appliquée ici). Comme on ne mesure que $5\times 5$ pixels au centre de chaque carré, la géométrie compte peu pour la valeur mesurée ; elle compte pour le positionnement des croix, d'où l'intérêt de contrôler les images. De même, aucune correction de vignetage n'est faite.
+  \item \textbf{Les droites ne sont pas encore appliquées aux images :} elles sont calculées et enregistrées pour les étapes suivantes.
+\end{itemize}
 
 \section{Bouton \bouton{Close}}\label{btn:step3_close}
 Ferme la fenêtre et rend la main au dialogue principal. Les fichiers produits (graphiques, images de contrôle, \texttt{shoot\_points.json}) restent dans le dossier de la mission. Le bouton \bouton{?} ouvre cette aide à la page de ce chapitre.

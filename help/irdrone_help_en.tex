@@ -820,6 +820,7 @@ Step~3 runs in three successive phases, chained automatically (Section~\ref{sec:
   \item \emph{Time offset computation} (\bouton{Compute time alignment} button): the offset $\Delta t$ that makes the two series of angles coincide is searched for (Section~\ref{btn:step3_time_shift});
   \item \emph{Pairing} (\bouton{Pair VIS / NIR images} button): each VIS image is associated with the NIR images closest in time (Section~\ref{btn:step3_pairing}).
 \end{enumerate}
+Once the images are paired, the step still chains, without any button, the radiometric detection (Section~\ref{btn:step3_radiometry}): it measures on the target the pixel values that will be used to convert the images into reflectance.
 
 \subsection{Automatic chaining}\label{sec:step3_chained}
 Step~3 never starts by itself: whether it is opened from Step~2 (\bouton{Continue with synchronisation}) or from the main window, the \bouton{Synchronise the cameras} button (dark blue, above the progress bar) runs the three phases in a row (Section~\ref{btn:step3_run}). A progress line shows the current phase and its result: number of targets seen, offset, number of pairs (Figure~\ref{fig:step3_chained}). A single question is asked, after the clock alignment (Section~\ref{btn:step3_overlap}).
@@ -979,6 +980,90 @@ This button is enabled once the time offset is known (computed or entered by han
   \item The result is saved in the \texttt{AerialPhotography\textbackslash shoot\_points.json} file, used by the following steps. The log gives the number of pairs created.
 \end{enumerate}
 The same NIR file can be used for several VIS images (for example if the NIR shooting rate is higher) and no maximum time difference is imposed: the quality of the pairing therefore depends on that of the synchronization.
+
+\section{Radiometric detection (after pairing)}\label{btn:step3_radiometry}
+As soon as the pairing is finished, Step~3 \emph{automatically} chains one last operation, without any button: the \emph{radiometric detection} (called ``phase~3.3'' in the code). While it runs, the progress bar spins continuously and the progress line reads ``Radiometric detection''. When it is done, the \bouton{Continue with image processing} button appears (Section~\ref{btn:step3_continue}).
+
+\subsection*{What is it for?}
+The pixel values of an image depend on the illumination, the camera, the exposure setting and the development of the image. To compare the bands with each other (and later compute a consistent NDVI), the value of a pixel must be related to a \emph{reflectance} (the fraction of light returned by the surface, between 0 and 1). The moving ArUco target of the synchronisation is used as a calibration target: some of its squares are black, the others white, and their reflectance is known. By measuring the pixel values on these squares, a \emph{radiometric line} $Y = aX + b$ is built for each band, converting a pixel value $X$ into a reflectance $Y$.
+
+\subsection*{The images used}
+These are the synchronisation images kept in Step~2 (the ``VIS sync'' and ``NIR sync'' windows of \texttt{FlightAnalytics\textbackslash flight\_timeline.json}), processed independently for the visible and for the infrared. In the Labout test mission, these are 13 VIS images (Nos.\ 4 to 16) and 11 NIR images (Nos.\ 56 to 66). On each of them the moving target (ID~0) is seen from above, rotating on its turntable, surrounded by the four fixed targets.
+
+\subsection*{What the software does for each image}
+\begin{enumerate}
+  \item \textbf{Development.} Each DNG is developed by RawTherapee with the \texttt{Aruco\_Detection.pp3} profile (increased contrast for detection), which gives an 8-bit JPEG. The VIS provides three bands, R, G and B; the NIR camera being monochrome, its band is read from the blue channel of the JPEG.
+  \item \textbf{Detection of target~0.} OpenCV (\texttt{DICT\_4X4\_50} dictionary) looks for ID~0 in this JPEG; it works in gray levels, for the VIS as for the NIR. The four corners of the marker are kept. If the target is not found, the image is ignored (flagged ``NO DETECTION'' on the check image).
+  \item \textbf{Locating the 16 squares.} A 4$\times$4 marker is a grid of $6\times 6$ cells: a one-cell black border, then $4\times 4 = 16$ data cells in the middle. From the four detected corners, the software divides the quadrilateral into $6\times 6$ cells (bilinear interpolation, hence valid even if the target is seen at an angle or rotated) and computes the center of the 16 central cells. Marker~0 has exactly 8 white cells and 8 black cells.
+  \item \textbf{Measurement.} In each band, the value of a square is the mean of a small $5\times 5$ pixel neighbourhood around its center. The 8 darkest squares are classified as ``black'', the 8 brightest as ``white''. Each image thus gives, for each band, a mean black value and a mean white value.
+\end{enumerate}
+
+\subsection*{Check images}
+One check image per image is saved in \texttt{Synchro\textbackslash radiometric\_check} (\texttt{VIS\_NNNN\_radiometric.jpg}, \texttt{NIR\_NNNN\_radiometric.jpg}). It shows the R band for the VIS and the NIR band for the infrared, in gray levels, with:
+\begin{itemize}
+  \item the \textbf{red frame}: the outline of the detected marker~0;
+  \item the \textbf{red target} (circle and cross): its center;
+  \item the \textbf{16 small light-blue crosses}: the points where the pixel values are measured.
+\end{itemize}
+The 16 crosses must fall in the middle of the cells, one on each white or black cell. If the frame is shifted or the crosses lie on cell edges, the measurement is not reliable: this is the check to make before relying on the line.
+
+\figureIRD[fig:radio_check_vis]{Step3_radiometric_VIS_full.jpg}{VIS check image (\texttt{VIS\_0009\_radiometric.jpg}, R band). The moving target (red frame) is surrounded by the four fixed targets.}{0.8}
+
+\figureIRD[fig:radio_check_vis_zoom]{Step3_radiometric_VIS_zoom.jpg}{Detail of the moving target in VIS: red frame, center (red target) and the 16 measurement points (light-blue crosses).}{0.55}
+
+\figureIRD[fig:radio_check_nir]{Step3_radiometric_NIR_full.jpg}{NIR check image (\texttt{NIR\_0060\_radiometric.jpg}). The strong lens distortion is visible: the image is not undistorted.}{0.8}
+
+\figureIRD[fig:radio_check_nir_zoom]{Step3_radiometric_NIR_zoom.jpg}{Detail of the moving target in NIR.}{0.5}
+
+\subsection*{How the line is built}
+The computation is done separately for each of the four bands (\texttt{band\_0} = R, \texttt{band\_1} = G, \texttt{band\_2} = B, \texttt{band\_3} = NIR).
+\begin{enumerate}
+  \item \textbf{Average over the images.} For each band, the black value and the white value measured above are averaged over all the synchronisation images where the target was detected. This gives $x_{black}$ and $x_{white}$ (in pixel units, 0 to 65,535), and their standard deviations $\sigma_{black}$ and $\sigma_{white}$ from one image to the next. The number of images used is saved (\texttt{num\_samples}).
+  \item \textbf{Reference reflectances.} The true reflectances of the black and white of the target are defined in the configuration file \texttt{config.py}:
+  \begin{center}
+  \begin{tabular}{lcc}
+    & black & white \\ \hline
+    Visible (R, G, B) & 0.04 & 0.95 \\
+    Infrared (NIR) & 0.06 & 0.92 \\
+  \end{tabular}
+  \end{center}
+  (constants \texttt{ARUCO\_BLACK\_REFLECTANCE\_*} and \texttt{ARUCO\_WHITE\_REFLECTANCE\_*}, with the suffix \texttt{\_VIS} or \texttt{\_NIR}). These are the values of a laser-printed target (white paper, black toner). They are to be replaced by the measured values once the target is painted (titanium white, carbon black): only the configuration file needs to be changed.
+  \item \textbf{The line.} It goes through the two mean points $(x_{black},\ r_{black})$ and $(x_{white},\ r_{white})$:
+  \begin{equation}
+    Y = aX + b, \qquad a = \frac{r_{white} - r_{black}}{x_{white} - x_{black}}, \qquad b = r_{black} - a\,x_{black}.
+  \end{equation}
+  This is the exact line through these two points, \emph{not a least-squares fit} over all the measurements. If black and white are less than one pixel unit apart, the band is discarded (``White/black too close'').
+  \item \textbf{Dispersion.} It expresses, in reflectance units, the uncertainty due to the variation of the measurements from one image to the next:
+  \begin{equation}
+    \sigma_Y = a\,\sqrt{\frac{\sigma_{black}^2 + \sigma_{white}^2}{2}}.
+  \end{equation}
+  The lower it is, the more consistent the synchronisation images are. In the Labout test it ranges from 0.004 (NIR) to 0.012 (R), i.e.\ less than 1.2\,\% reflectance.
+\end{enumerate}
+
+\subsection*{Files produced}
+They are written in \texttt{Synchro\textbackslash aruco\_calibration\_results}:
+\begin{itemize}
+  \item \texttt{radiometric\_line.json}: the useful result, the four lines;
+  \item \texttt{phase\_3\_3\_results.json}: the details (detections, values of the 16 squares of each image, per-band averages), to understand or check a result.
+\end{itemize}
+The images developed for the measurement are in \texttt{Synchro\textbackslash aruco\_quadruplets}. For each band, \texttt{radiometric\_line.json} contains:
+\begin{description}
+  \item[\texttt{a}, \texttt{b}] the coefficients of $Y = aX + b$;
+  \item[\texttt{disperstion}] the dispersion $\sigma_Y$ (the spelling of this name is the file's);
+  \item[\texttt{x\_black}, \texttt{x\_white}] the measured mean values of black and white;
+  \item[\texttt{ref\_black}, \texttt{ref\_white}] the reference reflectances used;
+  \item[\texttt{num\_samples}] the number of images used;
+  \item[\texttt{success}] \texttt{true} if the line could be computed (otherwise an \texttt{error} field says why).
+\end{description}
+Example (G band, test mission): $a = 1.834\times 10^{-5}$, $b = -0.2518$, so a pixel of value 40,000 corresponds to a reflectance $Y = 0.48$.
+
+\subsection*{Limits of the current state}
+\begin{itemize}
+  \item \textbf{The values come from an 8-bit JPEG, not from a linear TIF.} The \texttt{aruco\_NNNN\_*.tif} files are 16-bit TIFs, but their content is the 8-bit JPEG multiplied by 257: they have only 256 levels and keep the tone curve of the development (non-linear). Measuring on linear 16-bit TIFs, with the same geometry as the JPEG, is planned but not yet in place.
+  \item \textbf{White saturation in VIS.} For the three visible bands, the mean white value is 65,535: the white squares are saturated in the JPEGs. The VIS line is then anchored on a clipped value; its slope, hence the reflectance of bright pixels, is not very reliable. NIR is not affected (white measured at 49,076 in the test).
+  \item \textbf{No distortion correction.} Detection and measurement are done on the images as developed, without undistorting the lens (the distortion correction from the camera calibration is not applied here). Since only $5\times 5$ pixels are measured at the center of each square, geometry matters little for the measured value; it matters for the position of the crosses, hence the interest of checking the images. Likewise, no vignetting correction is made.
+  \item \textbf{The lines are not yet applied to the images:} they are computed and saved for the following steps.
+\end{itemize}
 
 \section{\bouton{Close} button}\label{btn:step3_close}
 Closes the window and returns control to the main dialog. The files produced (plots, check images, \texttt{shoot\_points.json}) remain in the mission folder. The \bouton{?} button opens this help at the page of this chapter.
