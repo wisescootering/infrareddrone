@@ -12,6 +12,7 @@ from typing import Optional, Tuple, Dict
 
 import cv2
 import numpy as np
+import threading
 
 
 def load_zhang_calibration(camera_name: str) -> Optional[Dict]:
@@ -616,6 +617,7 @@ _SAMPLE_HALF = 2          # the value of a square is the mean of a 5 x 5 pixel n
 _FULL_SCALE = 65535.0     # X = 65535 * linear value, as in the 16-bit TIF bands written by Step 4
 _SATURATION = 0.99        # a white square above this fraction of the full scale is reported as saturated
 _calibration_cache: Dict[str, Dict] = {}
+_MAX_WORKERS = 4         # images processed at once (about 1 GB of memory each)
 
 
 def _marker_cell_pattern(dictionary_name: str, marker_id: int) -> np.ndarray:
@@ -649,25 +651,31 @@ def _detect_marker(gray: np.ndarray, dictionary_name: str, marker_id: int) -> Op
     return None
 
 
-def _develop_detection_jpeg(dng_path: Path, out_dir: Path) -> Optional[Path]:
+def _develop_detection_jpeg(dng_path: Path, out_dir: Path, rt_threads: Optional[int] = None) -> Optional[Path]:
     """
-    Contrasted JPEG of a DNG for the detection (RawTherapee, Aruco_Detection.pp3), kept in out_dir and
-    developed again when the DNG is newer. Same command as the one of the synchronisation detection.
+    Contrasted JPEG of a DNG for the detection (RawTherapee, Aruco_Detection.pp3).
+
+    It is the image of the synchronisation detection (Step 3.1): Synchro/<VIS or NIR>/<name>_RawTherapee.jpg,
+    developed with the same profile and the same command. It is reused when it exists and is newer than the DNG
+    and than the profile, and written there otherwise (Step 3.1 then reuses it). Only the developed image is
+    shared, never a detection result.
     """
     import subprocess
     from config import require_tool, rawtherapee_environment
 
-    out_file = out_dir / f"{dng_path.stem}.jpg"
-    if out_file.exists() and out_file.stat().st_mtime >= dng_path.stat().st_mtime:
-        return out_file
+    out_file = out_dir / f"{dng_path.stem}_RawTherapee.jpg"
     profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
     if not profile.exists():
         logging.error(f"RawTherapee profile not found: {profile}")
         return None
+    newest_input = max(dng_path.stat().st_mtime, profile.stat().st_mtime)
+    if out_file.exists() and out_file.stat().st_mtime >= newest_input:
+        return out_file
+    out_dir.mkdir(parents=True, exist_ok=True)
     if out_file.exists():
         out_file.unlink()
     cmd = [require_tool("RAWTHERAPEEPATH"), "-t", "-o", str(out_file), "-j95", "-p", str(profile), "-c", str(dng_path)]
-    subprocess.call(cmd, env=rawtherapee_environment(None), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.call(cmd, env=rawtherapee_environment(rt_threads), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return out_file if out_file.exists() else None
 
 
@@ -678,8 +686,13 @@ def _detection_gray(bgr: np.ndarray, band: str) -> np.ndarray:
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
 
-def _undistort(image: np.ndarray, camera_name: str) -> np.ndarray:
-    """Undistortion of Step 4 (see the header of this section): same calibration, same warp function."""
+def _undistort(image: np.ndarray, camera_name: str, crop: Optional[Tuple[int, int, int, int]] = None) -> np.ndarray:
+    """
+    Undistortion of Step 4 (see the header of this section): same calibration, same warp function.
+
+    crop = (x, y, width, height): only that part of the undistorted image is computed and returned, with
+    the same values as cropping the whole undistorted image (warp() does it).
+    """
     import irdrone.utils as ut
     from registration.warp_flow import warp
 
@@ -689,24 +702,62 @@ def _undistort(image: np.ndarray, camera_name: str) -> np.ndarray:
     declared = calibration.get("size")
     if declared and [int(declared[0]), int(declared[1])] != [image.shape[1], image.shape[0]]:
         logging.warning(f"{camera_name}: calibration made for {declared}, image is {image.shape[1]}x{image.shape[0]}")
-    return warp(np.ascontiguousarray(image), calibration, np.eye(3))
+    return warp(np.ascontiguousarray(image), calibration, np.eye(3), crop=crop)
 
 
-def _load_linear_bands(dng_path: Path, band: str) -> Optional[np.ndarray]:
+_timers = threading.local()     # seconds spent in load_dng / load_tif by the current thread (see _install_timers)
+
+
+def _install_timers(pr):
+    """
+    Measure, per thread, the time of the two loaders of irdrone.process that Image.lineardata calls
+    (load_dng: RawTherapee conversion and reading; load_tif: reading of its TIFF), to split the time of
+    the linear development in the log and in phase_3_3_results.json. Nothing else changes: the wrappers
+    return what the loaders return. Returns the function that puts the originals back.
+    """
+    import time
+    original_dng, original_tif = pr.load_dng, pr.load_tif
+
+    def timed(original, attribute):
+        def wrapper(*args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                setattr(_timers, attribute, getattr(_timers, attribute, 0.0) + time.perf_counter() - started)
+        return wrapper
+
+    pr.load_dng, pr.load_tif = timed(original_dng, "dng"), timed(original_tif, "tif")
+
+    def uninstall():
+        pr.load_dng, pr.load_tif = original_dng, original_tif
+    return uninstall
+
+
+def _load_linear_bands(dng_path: Path, band: str, detail: Optional[Dict[str, float]] = None) -> Optional[np.ndarray]:
     """
     Linear bands of a DNG, as Step 4 gets them (irdrone.process.Image.lineardata), float32 in [0, 1]:
     H x W x 3 (R, G, B) for the VIS, H x W for the NIR (mean of the 3 channels, as the NIR band of Step 4).
 
     The RawTherapee proxies that this call creates next to the DNG are removed afterwards (the ones that
     already existed are kept). Image.clean_proxy() is not used: for a NIR .dng it would delete the DNG itself.
+
+    detail, when given, receives the seconds of: meta (Image(), the DNG metadata), rawtherapee (conversion),
+    read_tif (reading its TIFF), chain (the rest of lineardata: shading, black point, display image), post.
     """
+    import time
     import irdrone.process as pr
 
     proxy = Path(pr.cached_tif(str(dng_path)))
     proxies = [proxy, Path(str(proxy).replace("_RawTherapee.tif", "_RawTherapee_linear.tif"))]
     already_there = [p for p in proxies if p.exists()]
+    _timers.dng = _timers.tif = 0.0
+    t_start = time.perf_counter()
     try:
-        linear = pr.Image(str(dng_path)).lineardata
+        image = pr.Image(str(dng_path))
+        t_meta = time.perf_counter()
+        linear = image.lineardata
+        t_get = time.perf_counter()
     finally:
         for p in proxies:
             if p not in already_there and p.exists():
@@ -719,7 +770,17 @@ def _load_linear_bands(dng_path: Path, band: str) -> Optional[np.ndarray]:
     linear = np.asarray(linear, dtype=np.float32)
     if band == "NIR":
         linear = linear.mean(axis=2)
-    return np.ascontiguousarray(linear)
+    linear = np.ascontiguousarray(linear)
+    if detail is not None:
+        t_end = time.perf_counter()
+        detail.update({
+            "meta": round(t_meta - t_start, 2),
+            "rawtherapee": round(_timers.dng - _timers.tif, 2),
+            "read_tif": round(_timers.tif, 2),
+            "chain": round((t_get - t_meta) - _timers.dng, 2),
+            "post": round(t_end - t_get, 2),
+        })
+    return linear
 
 
 def _exposure_factor(dng_path: Path) -> Optional[float]:
@@ -747,33 +808,53 @@ def _sample_cells(plane: np.ndarray, centers: np.ndarray) -> Optional[np.ndarray
 
 
 def _measure_image(dng_path: Path, band: str, work_dir: Path, camera: str,
-                   dictionary_name: str, marker_id: int, pattern: np.ndarray):
+                   dictionary_name: str, marker_id: int, pattern: np.ndarray, rt_threads: Optional[int] = None):
     """
     Detect the marker in one image and measure its black and white squares in every band.
 
     Returns (entry, gray, centers): entry is the record saved in phase_3_3_results.json (with "detected",
-    and "bands" when the measure was done, or "error"), gray the undistorted detection image and centers
-    the 16 centers (None if the marker was not found), both for the check image.
+    and "bands" when the measure was done, or "error", and "seconds": the time of each stage), gray the
+    undistorted detection image and centers the 16 centers (None if the marker was not found), both for the
+    check image.
     """
+    import time
+
     entry: Dict = {"file": dng_path.name, "detected": False}
-    jpeg = _develop_detection_jpeg(dng_path, work_dir)
+    seconds: Dict[str, float] = {}
+    entry["seconds"] = seconds
+    t = time.perf_counter()
+
+    def lap(name):
+        nonlocal t
+        now = time.perf_counter()
+        seconds[name] = round(now - t, 2)
+        t = now
+
+    jpeg = _develop_detection_jpeg(dng_path, work_dir, rt_threads)
+    lap("jpeg")
     if jpeg is None:
         entry["error"] = "detection JPEG could not be developed"
         return entry, None, None
     from image_io import imread
     bgr = imread(str(jpeg), cv2.IMREAD_COLOR)
+    lap("jpeg_read")
     if bgr is None:
         entry["error"] = "detection JPEG could not be read"
         return entry, None, None
     gray = _undistort(_detection_gray(bgr, band), camera)
+    lap("gray_undistort")
     corners = _detect_marker(gray, dictionary_name, marker_id)
+    lap("aruco")
     if corners is None:
         entry["error"] = f"marker {marker_id} not detected"
         return entry, gray, None
     centers = locate_aruco_checkerboard_squares(corners)
     entry.update({"detected": True, "center": corners.mean(axis=0).tolist(), "corners": corners.tolist()})
 
-    linear = _load_linear_bands(dng_path, band)
+    detail: Dict[str, float] = {}
+    linear = _load_linear_bands(dng_path, band, detail)
+    lap("linear")
+    seconds.update({f"linear_{name}": value for name, value in detail.items()})
     if linear is None:
         entry["error"] = "linear bands could not be developed"
         return entry, gray, centers
@@ -781,7 +862,11 @@ def _measure_image(dng_path: Path, band: str, work_dir: Path, camera: str,
         # The bijection between the detection image and the linear image is lost: no measure
         entry["error"] = f"geometry differs: detection {gray.shape[:2]}, linear {linear.shape[:2]}"
         return entry, gray, centers
+
+    # Whole image undistorted, as the detection image: the squares are located in that geometry (and the squares
+    # of the future calibration device will be found from the marker, away from it, by its local frame)
     linear = _undistort(linear, camera)
+    lap("linear_undistort")
     planes = {0: linear[:, :, 0], 1: linear[:, :, 1], 2: linear[:, :, 2]} if band == "VIS" else {3: linear}
 
     entry["exposure_factor"] = _exposure_factor(dng_path)
@@ -797,7 +882,23 @@ def _measure_image(dng_path: Path, band: str, work_dir: Path, camera: str,
             "white_mean": float(white.mean()), "white_std": float(white.std()), "white_max": float(white.max()),
             "black_mean": float(black.mean()), "black_std": float(black.std()),
         }
+    lap("sample")
     return entry, gray, centers
+
+
+def _process_job(job, synchro_dir: Path, check_dir: Path, dictionary_name: str, marker_id: int,
+                 pattern: np.ndarray, rt_threads: Optional[int]) -> Dict:
+    """One image of the pipeline (run in a thread): measure it and save its check image."""
+    band, number, dng_path, camera = job
+    try:
+        entry, gray, centers = _measure_image(dng_path, band, synchro_dir / band, camera,
+                                              dictionary_name, marker_id, pattern, rt_threads)
+    except Exception as e:
+        logging.error(f"{band} {number}: {e}", exc_info=True)
+        entry, gray, centers = {"file": dng_path.name, "detected": False, "error": str(e)}, None, None
+    if gray is not None:
+        _save_check_image(check_dir, band, number, gray, entry.get("corners"), centers)
+    return entry
 
 
 def _save_check_image(check_dir: Path, band: str, number: str, gray: np.ndarray,
@@ -932,9 +1033,10 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
     Phase 3.3: radiometric lines of the four bands from the ArUco target of the synchronisation images
     (see the header of this section for the principle).
 
-    For each VIS and NIR image of the synchronisation window (flight_timeline.json, "confirmed"):
-      detection of the marker in the undistorted gray image, check image in Synchro/radiometric_check,
-      measure of its 16 squares in the linear bands, then lines computed over all the images.
+    For each VIS and NIR image of the synchronisation window (flight_timeline.json, "confirmed"), several
+    images at once: detection of the marker in the undistorted gray image (the development of Step 3.1 is
+    reused), check image in Synchro/radiometric_check, measure of its 16 squares in the linear bands; then the
+    lines are computed over all the images.
 
     Parameters:
       mission_path: Path to mission
@@ -944,6 +1046,10 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
       Dict with "images" (the measure of every image), "radiometric_lines" and "exposure_reference_factor",
       or None if no image could be measured.
     """
+    import multiprocessing
+    import time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     mission_path = Path(mission_path)
 
     def progress(msg, pct=None):
@@ -951,9 +1057,15 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
             progress_callback(msg, pct)
         logging.info(msg)
 
+    previous_threads = None
+    threads_set = False
+    uninstall_timers = None
+    pr = None
     try:
         import config
+        import irdrone.process as pr
 
+        started = time.perf_counter()
         progress("=" * 60)
         progress("Phase 3.3 Radiometric lines (ArUco target)")
         progress(f"Mission: {mission_path.name}")
@@ -970,9 +1082,8 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
         progress(f"Target: ArUco {dictionary_name} ID {marker_id} ({int(pattern.sum())} white and "
                  f"{int((~pattern).sum())} black squares)")
 
-        work_dir = mission_path / "Synchro" / "radiometric_jpeg"
-        check_dir = mission_path / "Synchro" / "radiometric_check"
-        work_dir.mkdir(parents=True, exist_ok=True)
+        synchro_dir = mission_path / "Synchro"
+        check_dir = synchro_dir / "radiometric_check"
         check_dir.mkdir(parents=True, exist_ok=True)
 
         aerial = mission_path / "AerialPhotography"
@@ -986,26 +1097,50 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
             progress("❌ No synchronisation image found in AerialPhotography")
             return None
 
+        # Several images at once: a RawTherapee conversion is a separate process, the rest releases the GIL.
+        # The conversions share the physical cores; each image takes about 1 GB of memory (hence the cap).
+        cpu = max(1, multiprocessing.cpu_count())
+        workers = max(1, min(len(jobs), _MAX_WORKERS, cpu // 2))
+        rt_threads = max(1, (cpu // 2) // workers)
+        progress(f"{len(jobs)} images, {workers} at a time, {rt_threads} RawTherapee thread(s) each")
+        previous_threads = pr.rawtherapee_threads       # used by the linear development of Step 4's loader
+        pr.rawtherapee_threads = rt_threads
+        threads_set = True
+        uninstall_timers = _install_timers(pr)
+
         entries: Dict[str, Dict] = {}
-        for index, (band, number, dng_path, camera) in enumerate(jobs):
-            progress(f"Radiometric detection: {band} {number} ({index + 1}/{len(jobs)})", int(5 + 85 * index / len(jobs)))
-            try:
-                entry, gray, centers = _measure_image(dng_path, band, work_dir, camera,
-                                                      dictionary_name, marker_id, pattern)
-            except Exception as e:
-                logging.error(f"{band} {number}: {e}", exc_info=True)
-                entry, gray, centers = {"file": dng_path.name, "detected": False, "error": str(e)}, None, None
-            entries[f"{band}_{number}"] = entry
-            if gray is not None:
-                _save_check_image(check_dir, band, number, gray, entry.get("corners"), centers)
-            if entry.get("error"):
-                progress(f"⚠ {band} {number}: {entry['error']}")
+        results: Dict[int, Dict] = {}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            # The longest images (NIR) first: those that start last leave the other cores idle at the end
+            order = sorted(range(len(jobs)), key=lambda i: jobs[i][0] != "NIR")
+            futures = {pool.submit(_process_job, jobs[index], synchro_dir, check_dir, dictionary_name, marker_id,
+                                   pattern, rt_threads): index for index in order}
+            for done, future in enumerate(as_completed(futures), start=1):
+                index = futures[future]
+                band, number = jobs[index][0], jobs[index][1]
+                results[index] = future.result()
+                progress(f"Radiometric detection: {band} {number} ({done}/{len(jobs)})", int(5 + 85 * done / len(jobs)))
+                if results[index].get("error"):
+                    progress(f"⚠ {band} {number}: {results[index]['error']}")
+        for index, (band, number, _dng, _camera) in enumerate(jobs):       # in the order of the images
+            entries[f"{band}_{number}"] = results[index]
 
         measured = sum(1 for e in entries.values() if e.get("bands"))
         if measured == 0:
             progress("❌ The target could not be measured on any image")
             return None
         progress(f"✓ Target measured on {measured} of {len(jobs)} images", 92)
+        mean_seconds = {}
+        for band in ("VIS", "NIR"):
+            stages = {}
+            for key, e in entries.items():
+                if key.startswith(band + "_"):
+                    for name, value in e.get("seconds", {}).items():
+                        stages.setdefault(name, []).append(value)
+            mean = {name: round(float(np.mean(v)), 1) for name, v in stages.items() if np.mean(v) >= 0.05}
+            if mean:
+                mean_seconds[band] = mean
+                progress(f"Mean seconds per {band} image: " + ", ".join(f"{k} {v}" for k, v in mean.items()))
 
         lines, reference = compute_radiometric_lines(entries)
         for name, line in lines.items():
@@ -1016,11 +1151,14 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
             "vis_camera": config.VIS_CAMERA, "nir_camera": config.NIR_CAMERA,
             "vis_range": list(vis_range), "nir_range": list(nir_range),
             "square_sample": f"{2 * _SAMPLE_HALF + 1}x{2 * _SAMPLE_HALF + 1} pixels",
+            "workers": workers, "rawtherapee_threads": rt_threads,
+            "seconds": round(time.perf_counter() - started, 1),
+            "mean_seconds": mean_seconds,
         }
         save_radiometric_results(mission_path, entries, lines, reference, settings)
 
         progress("=" * 60)
-        progress("✓ Phase 3.3 Pipeline Complete")
+        progress(f"✓ Phase 3.3 Pipeline Complete ({settings['seconds']} s)")
         progress("=" * 60, 100)
         return {"images": entries, "radiometric_lines": lines, "exposure_reference_factor": reference}
 
@@ -1028,3 +1166,8 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
         progress(f"❌ Pipeline error: {e}")
         logging.error("Pipeline error details:", exc_info=True)
         return None
+    finally:
+        if uninstall_timers:
+            uninstall_timers()
+        if threads_set:
+            pr.rawtherapee_threads = previous_threads
