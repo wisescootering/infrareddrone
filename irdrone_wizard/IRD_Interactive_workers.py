@@ -1718,3 +1718,52 @@ class Alti_GPS(QtCore.QObject):
             print("Error in Alti_GPS:", e)
             self.error.emit(str(e))
 
+
+# =======================================================================================
+#     Phase 3.3 Radiometric Calibration Worker
+# =======================================================================================
+
+class Phase33WorkerSignals(QObject):
+    """Signals emitted by the Phase 3.3 radiometric calibration worker."""
+
+    stage = pyqtSignal(str)       # Current processing stage message
+    finished = pyqtSignal(dict)   # Pipeline result dict
+    error = pyqtSignal(str)       # Error message
+
+
+class Phase33Worker(QRunnable):
+    """
+    Worker to run Phase 3.3 ArUco radiometric calibration pipeline in a separate thread.
+
+    Executes run_phase_3_3_pipeline asynchronously and emits signals for progress updates.
+    """
+
+    def __init__(self, mission_path: Path):
+        super().__init__()
+        self.mission_path = Path(mission_path)
+        self.signals = Phase33WorkerSignals()
+
+    def run(self):
+        """Execute Phase 3.3 pipeline in a separate thread."""
+        try:
+            from aruco_calibration import run_phase_3_3_pipeline
+
+            def progress_callback(message: str, percent=None):
+                """Callback to display radiometric calibration progress."""
+                if message.strip():
+                    self.signals.stage.emit(message.strip())
+
+            # Execute the pipeline
+            pipeline_result = run_phase_3_3_pipeline(self.mission_path, progress_callback)
+
+            # Emit the result
+            if pipeline_result:
+                self.signals.finished.emit(pipeline_result)
+            else:
+                self.signals.error.emit("Pipeline returned no results")
+
+        except Exception as e:
+            import traceback
+            error_msg = f"Phase 3.3 pipeline error: {str(e)}\n{traceback.format_exc()}"
+            self.signals.error.emit(error_msg)
+

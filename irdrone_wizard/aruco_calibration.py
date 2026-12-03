@@ -2,7 +2,7 @@
 """
 Phase 3.3: ArUco calibration for radiometric normalization.
 
-Creates TIF quadruplets from shoot_points pairing for ArUco detection.
+Radiometric lines of the four bands (R, G, B, NIR) from the ArUco target of the synchronisation images.
 """
 
 import json
@@ -584,878 +584,365 @@ def _fallback_identify_synchro_images(mission_path: Path) -> Dict[str, str]:
         return pairs
 
 
-def create_aruco_quadruplets(mission_path: Path) -> Optional[Tuple[int, int]]:
+# =====================================================================================================
+#  Phase 3.3 - radiometric lines from the ArUco target
+# =====================================================================================================
+#
+#  Detection and measurement are two different jobs, done on two different developments of the same DNG:
+#
+#   * DETECTION (geometry only): the DNG is developed by RawTherapee with Aruco_Detection.pp3 (strong
+#     contrast, not linear), turned into gray (VIS: standard luminance; NIR: mean of the 3 channels, the
+#     same gray as the NIR band of Step 4) and undistorted. The marker is found in that undistorted image.
+#
+#   * MEASUREMENT (radiometry): the pixel values are read in the LINEAR data of the same DNG, built exactly
+#     as Step 4 builds its bands (irdrone.process.Image.lineardata: RawTherapee *_linear.pp3, black point and
+#     shading correction of the SJCam, clip), then undistorted with the same calibration and the same
+#     function as Step 4. The detection image and the linear image therefore have the same geometry
+#     (one pixel of one is the same pixel of the other) and one detection serves all the bands.
+#
+#  Undistortion: the same as Step 4 (automatic_registration.align_raw): the calibration given by
+#  irdrone.utils.cameracalibration(config.VIS_CAMERA / config.NIR_CAMERA), i.e. "DJI_RAW" and "M20_RAW", and
+#  registration.warp_flow.warp(image, calibration, np.eye(3)): undistortion alone, same image size, no crop.
+#
+#  The detection does not use any result of the synchronisation (Step 3 angles): the target and its dictionary
+#  are given by config.ARUCO_RADIOMETRIC_MARKER_ID and config.ARUCO_RADIOMETRIC_DICTIONARY.
+#
+#  Exposure: each measured value is normalised by the EXIF exposure factor (t * ISO / 100 / N^2, read in the
+#  .exif file next to each DNG, see spectral_balance.exif_exposure_factor) to the median factor of the images
+#  of the same camera. The lines are therefore valid for the bands normalised by the exposure (Step 6, "exif").
+#  The reference factor is saved in radiometric_line.json.
+
+_SAMPLE_HALF = 2          # the value of a square is the mean of a 5 x 5 pixel neighbourhood of its center
+_FULL_SCALE = 65535.0     # X = 65535 * linear value, as in the 16-bit TIF bands written by Step 4
+_SATURATION = 0.99        # a white square above this fraction of the full scale is reported as saturated
+_calibration_cache: Dict[str, Dict] = {}
+
+
+def _marker_cell_pattern(dictionary_name: str, marker_id: int) -> np.ndarray:
     """
-    Create JPEG images from VIS and NIR DNGs using RawTherapee for ArUco detection.
+    Colors of the 16 data cells of an ArUco marker, in the order of locate_aruco_checkerboard_squares()
+    (row by row, from the first corner returned by OpenCV): True = white cell, False = black cell.
 
-    For now: Creates JPEG 8-bit only (for geometric detection validation).
-    TODO: Add TIF 16-bit linear radiometric data once RawTherapee issue resolved.
-
-    Uses flight_timeline.json "confirmed" ranges, processes VIS and NIR independently.
-
-    Parameters:
-      mission_path: Path to mission
-
-    Returns:
-      Tuple of (vis_count, nir_count) created, or None if error
+    Taken from the dictionary, not from the measured intensities: the number of white cells depends on
+    the marker (8 of 16 for ID 0, which is not true for every ID).
     """
-    mission_path = Path(mission_path)
+    aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary_name))
+    if hasattr(cv2.aruco, "generateImageMarker"):
+        marker = cv2.aruco.generateImageMarker(aruco_dict, marker_id, 6)
+    else:
+        marker = cv2.aruco.drawMarker(aruco_dict, marker_id, 6)
+    return (marker[1:5, 1:5] > 127).reshape(-1)
 
-    try:
-        from config import require_tool, rawtherapee_environment
-        import subprocess
 
-        # Get VIS and NIR ranges from flight_timeline.json
-        vis_range, nir_range = get_vis_nir_ranges(mission_path)
-        if vis_range is None or nir_range is None:
-            logging.error("❌ Cannot read VIS/NIR ranges from flight_timeline.json")
-            return None
-
-        logging.info("✓ Ranges loaded from flight_timeline.json")
-
-        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
-        aruco_folder.mkdir(parents=True, exist_ok=True)
-
-        aerial_photo = mission_path / "AerialPhotography"
-        vis_folder = aerial_photo / "VIS"
-        nir_folder = aerial_photo / "NIR"
-
-        created_vis = 0
-        created_nir = 0
-
-        rt_path = require_tool("RAWTHERAPEEPATH")
-        aruco_profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
-
-        if not aruco_profile.exists():
-            logging.warning(f"⚠ Aruco_Detection.pp3 not found, will use default")
-
-        # ========== Process VIS images ==========
-        logging.info(f"\n📊 Processing VIS images: {vis_range[0]:04d}-{vis_range[1]:04d}")
-        vis_start, vis_end = vis_range
-
-        for vis_num in range(vis_start, vis_end + 1):
-            try:
-                vis_filename = f"VIS_{vis_num:04d}.dng"
-                vis_path = vis_folder / vis_filename
-
-                if not vis_path.exists():
-                    logging.debug(f"  ⊘ {vis_filename} not found")
-                    continue
-
-                logging.info(f"  {vis_filename}...")
-
-                # Create JPEG for ArUco detection with high contrast profile
-                temp_jpeg_path = aruco_folder / f".tmp_VIS_{vis_num:04d}_detect.jpg"
-
-                cmd_jpeg = [rt_path, "-t", "-j95", "-o", str(temp_jpeg_path)]
-                if aruco_profile.exists():
-                    cmd_jpeg.extend(["-p", str(aruco_profile)])
-                cmd_jpeg.extend(["-c", str(vis_path)])
-
-                logging.debug(f"    Creating stub image...")
-                result = subprocess.call(cmd_jpeg, env=rawtherapee_environment(None),
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-                if temp_jpeg_path.exists():
-                    # Convert to per-band TIF stubs (R, G, B for radiometric calibration)
-                    from image_io import imread, imwrite
-                    jpeg_data = imread(str(temp_jpeg_path), cv2.IMREAD_COLOR)
-                    if jpeg_data is not None:
-                        # Convert 8-bit to 16-bit for compatibility with radiometric calibration
-                        tif_data_16 = (jpeg_data.astype(np.uint16) * 257)
-
-                        # Save as stub TIFs for each band (VIS creates R, G, B)
-                        for band_idx, band_name in enumerate(["R", "G", "B"]):
-                            if band_idx < tif_data_16.shape[2]:
-                                band_data = tif_data_16[:, :, band_idx]
-                                band_tif_name = f"aruco_{vis_num:04d}_{band_name}.tif"
-                                band_tif_path = aruco_folder / band_tif_name
-                                if imwrite(str(band_tif_path), band_data):
-                                    logging.debug(f"      stub: {band_tif_name}")
-
-                        created_vis += 1
-
-                        # Clean up temp JPEG
-                        temp_jpeg_path.unlink(missing_ok=True)
-                else:
-                    logging.error(f"    ❌ Failed to create stub (exit code {result})")
-
-            except Exception as e:
-                logging.error(f"    ❌ Error: {e}")
-                continue
-
-        # ========== Process NIR images ==========
-        logging.info(f"\n📊 Processing NIR images: {nir_range[0]:04d}-{nir_range[1]:04d}")
-        nir_start, nir_end = nir_range
-
-        for nir_num in range(nir_start, nir_end + 1):
-            try:
-                nir_filename = f"NIR_{nir_num:04d}.dng"
-                nir_path = nir_folder / nir_filename
-
-                if not nir_path.exists():
-                    logging.debug(f"  ⊘ {nir_filename} not found")
-                    continue
-
-                logging.info(f"  {nir_filename}...")
-
-                # Create JPEG for ArUco detection
-                temp_jpeg_path = nir_path.parent / f".tmp_NIR_{nir_num:04d}_detect.jpg"
-
-                cmd_jpeg = [rt_path, "-t", "-j95", "-o", str(temp_jpeg_path)]
-                if aruco_profile.exists():
-                    cmd_jpeg.extend(["-p", str(aruco_profile)])
-                cmd_jpeg.extend(["-c", str(nir_path)])
-
-                logging.debug(f"    Creating stub image...")
-                result = subprocess.call(cmd_jpeg, env=rawtherapee_environment(None),
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-                if temp_jpeg_path.exists():
-                    # Convert to per-band TIF stub (NIR uses blue channel)
-                    from image_io import imread, imwrite
-                    jpeg_data = imread(str(temp_jpeg_path), cv2.IMREAD_COLOR)
-                    if jpeg_data is not None:
-                        # Convert 8-bit to 16-bit for compatibility with radiometric calibration
-                        tif_data_16 = (jpeg_data.astype(np.uint16) * 257)
-
-                        # Save as stub TIF for NIR (blue channel only)
-                        blue_channel_16 = tif_data_16[:, :, 0]  # B is at index 0 in BGR
-                        nir_tif_name = f"aruco_{nir_num:04d}_NIR.tif"
-                        nir_tif_path = aruco_folder / nir_tif_name
-                        if imwrite(str(nir_tif_path), blue_channel_16):
-                            logging.debug(f"      stub: {nir_tif_name}")
-
-                        created_nir += 1
-
-                        # Clean up temp JPEG
-                        temp_jpeg_path.unlink(missing_ok=True)
-                else:
-                    logging.error(f"    ❌ Failed to create stub (exit code {result})")
-
-            except Exception as e:
-                logging.error(f"    ❌ Error: {e}")
-                continue
-
-        logging.info(f"\n✓ Created {created_vis} VIS + {created_nir} NIR grayscale stub images")
-        logging.info(f"   Stubs stored in: {aruco_folder}")
-        logging.info(f"   Diagnostic images in: {mission_path / 'Synchro' / 'radiometric_check'}")
-
-        return created_vis, created_nir
-
-    except Exception as e:
-        logging.error(f"❌ Error creating JPEGs: {e}", exc_info=True)
+def _detect_marker(gray: np.ndarray, dictionary_name: str, marker_id: int) -> Optional[np.ndarray]:
+    """4 x 2 corners (float32) of the marker `marker_id` in a gray uint8 image, or None."""
+    aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary_name))
+    if hasattr(cv2.aruco, "ArucoDetector"):
+        corners_list, ids, _ = cv2.aruco.ArucoDetector(aruco_dict, cv2.aruco.DetectorParameters()).detectMarkers(gray)
+    else:
+        corners_list, ids, _ = cv2.aruco.detectMarkers(gray, aruco_dict, parameters=cv2.aruco.DetectorParameters_create())
+    if ids is None:
         return None
+    for corners, found_id in zip(corners_list, ids.flatten()):
+        if int(found_id) == int(marker_id):
+            return corners.reshape((4, 2)).astype(np.float32)
+    return None
 
 
-
-
-
-def save_aruco_diagnostic_images(mission_path: Path, aruco_detections: Dict) -> int:
+def _develop_detection_jpeg(dng_path: Path, out_dir: Path) -> Optional[Path]:
     """
-    Save diagnostic images with ArUco and checkerboard squares drawn.
-
-    For VIS: One diagnostic per image (use band 0 / R since geometry is identical for R/G/B).
-    For NIR: One diagnostic per image.
-
-    TIF files are stored per-band (R, G, B for VIS; NIR for NIR) but detection
-    is shared (same geometry for all bands of same spectral type).
-    """
-    try:
-        from image_io import imread, imwrite
-
-        check_folder = mission_path / "Synchro" / "radiometric_check"
-        check_folder.mkdir(parents=True, exist_ok=True)
-
-        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
-        saved_count = 0
-
-        logging.info(f"Creating diagnostic images in {check_folder}")
-
-        for key, detections in aruco_detections.items():
-            try:
-                # Parse key: aruco_VIS_NNNN or aruco_NIR_ZZZZ
-                if key.startswith("aruco_VIS_"):
-                    is_vis = True
-                    num_str = key.replace("aruco_VIS_", "")
-                    # For VIS: load R (band 0) for visualization - geometry identical to G and B
-                    band_tif_name = f"aruco_{num_str}_R.tif"
-                    band_name = "R"
-                    band_idx = 0
-                elif key.startswith("aruco_NIR_"):
-                    is_vis = False
-                    num_str = key.replace("aruco_NIR_", "")
-                    band_tif_name = f"aruco_{num_str}_NIR.tif"
-                    band_name = "NIR"
-                    band_idx = 3
-                else:
-                    logging.warning(f"Unknown key format: {key}")
-                    continue
-
-                band_path = aruco_folder / band_tif_name
-
-                if not band_path.exists():
-                    logging.debug(f"Cannot find {band_tif_name}")
-                    continue
-
-                band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
-                if band is None:
-                    logging.warning(f"Cannot read {band_tif_name}")
-                    continue
-
-                # Normalize to uint8 for display
-                if band.dtype == np.uint16:
-                    band_disp = (band.astype(np.float32) / 256).astype(np.uint8)
-                else:
-                    band_disp = band.astype(np.uint8)
-
-                # Convert to BGR for drawing
-                band_color = cv2.cvtColor(band_disp, cv2.COLOR_GRAY2BGR)
-
-                # Draw ArUco and checkerboard if detected
-                band_key = f"band_{band_idx}"
-                if band_key in detections and detections[band_key].get("detected"):
-                    center = detections[band_key].get("center")
-                    corners = detections[band_key].get("corners")
-
-                    if center and corners:
-                        # Draw ArUco corners and center
-                        cx, cy = int(center[0]), int(center[1])
-                        cv2.circle(band_color, (cx, cy), 10, (0, 0, 255), 3)
-
-                        corners_arr = np.array(corners, dtype=np.int32)
-                        cv2.polylines(band_color, [corners_arr], True, (0, 0, 255), 3)
-
-                        # Draw small cross at ArUco center
-                        cv2.line(band_color, (cx - 20, cy), (cx + 20, cy), (0, 0, 255), 2)
-                        cv2.line(band_color, (cx, cy - 20), (cx, cy + 20), (0, 0, 255), 2)
-
-                        # Locate and draw checkerboard squares
-                        square_centers = locate_aruco_checkerboard_squares(corners_arr.astype(np.float32))
-                        if square_centers is not None and len(square_centers) == 16:
-                            for sq_idx, (sq_x, sq_y) in enumerate(square_centers):
-                                sq_x, sq_y = int(sq_x), int(sq_y)
-                                cv2.line(band_color, (sq_x - 5, sq_y), (sq_x + 5, sq_y), (255, 255, 0), 1)
-                                cv2.line(band_color, (sq_x, sq_y - 5), (sq_x, sq_y + 5), (255, 255, 0), 1)
-                                cv2.circle(band_color, (sq_x, sq_y), 3, (255, 255, 0), 1)
-                        else:
-                            logging.warning(f"Could not locate checkerboard squares for {key}")
-                else:
-                    cv2.putText(band_color, "NO DETECTION", (50, 50),
-                               cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
-
-                # Save ONE diagnostic image per image (not per-band)
-                modality = "VIS" if is_vis else "NIR"
-                output_name = f"{modality}_{num_str}_radiometric.jpg"
-                output_path = check_folder / output_name
-
-                if imwrite(str(output_path), band_color):
-                    logging.debug(f"Saved: {output_name}")
-                    saved_count += 1
-                else:
-                    logging.warning(f"Failed to save: {output_path}")
-
-            except Exception as e:
-                logging.warning(f"Error creating diagnostic for {key}: {e}")
-                continue
-
-        logging.info(f"✓ Diagnostic images saved: {saved_count} in {check_folder}")
-        return saved_count
-
-    except Exception as e:
-        logging.error(f"Error creating diagnostic images: {e}", exc_info=True)
-        return 0
-
-
-def detect_aruco_id0_in_quadruplets(mission_path: Path) -> Dict[str, Dict]:
-    """
-    Detect ArUco ID0 in both VIS and NIR images using ranges from flight_timeline.json.
-
-    Uses Aruco_Detection.pp3 JPEG for detection (not TIF).
-    Returns detection results with VIS_/NIR_ prefixes to avoid collisions.
+    Contrasted JPEG of a DNG for the detection (RawTherapee, Aruco_Detection.pp3), kept in out_dir and
+    developed again when the DNG is newer. Same command as the one of the synchronisation detection.
     """
     import subprocess
     from config import require_tool, rawtherapee_environment
 
-    mission_path = Path(mission_path)
+    out_file = out_dir / f"{dng_path.stem}.jpg"
+    if out_file.exists() and out_file.stat().st_mtime >= dng_path.stat().st_mtime:
+        return out_file
+    profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
+    if not profile.exists():
+        logging.error(f"RawTherapee profile not found: {profile}")
+        return None
+    if out_file.exists():
+        out_file.unlink()
+    cmd = [require_tool("RAWTHERAPEEPATH"), "-t", "-o", str(out_file), "-j95", "-p", str(profile), "-c", str(dng_path)]
+    subprocess.call(cmd, env=rawtherapee_environment(None), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return out_file if out_file.exists() else None
 
+
+def _detection_gray(bgr: np.ndarray, band: str) -> np.ndarray:
+    """Gray uint8 image of the detection JPEG: luminance for the VIS, mean of the 3 channels for the NIR."""
+    if band == "NIR":
+        return np.ascontiguousarray(np.rint(bgr.astype(np.float32).mean(axis=2)).astype(np.uint8))
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+
+def _undistort(image: np.ndarray, camera_name: str) -> np.ndarray:
+    """Undistortion of Step 4 (see the header of this section): same calibration, same warp function."""
+    import irdrone.utils as ut
+    from registration.warp_flow import warp
+
+    if camera_name not in _calibration_cache:
+        _calibration_cache[camera_name] = ut.cameracalibration(camera=camera_name)
+    calibration = _calibration_cache[camera_name]
+    declared = calibration.get("size")
+    if declared and [int(declared[0]), int(declared[1])] != [image.shape[1], image.shape[0]]:
+        logging.warning(f"{camera_name}: calibration made for {declared}, image is {image.shape[1]}x{image.shape[0]}")
+    return warp(np.ascontiguousarray(image), calibration, np.eye(3))
+
+
+def _load_linear_bands(dng_path: Path, band: str) -> Optional[np.ndarray]:
+    """
+    Linear bands of a DNG, as Step 4 gets them (irdrone.process.Image.lineardata), float32 in [0, 1]:
+    H x W x 3 (R, G, B) for the VIS, H x W for the NIR (mean of the 3 channels, as the NIR band of Step 4).
+
+    The RawTherapee proxies that this call creates next to the DNG are removed afterwards (the ones that
+    already existed are kept). Image.clean_proxy() is not used: for a NIR .dng it would delete the DNG itself.
+    """
+    import irdrone.process as pr
+
+    proxy = Path(pr.cached_tif(str(dng_path)))
+    proxies = [proxy, Path(str(proxy).replace("_RawTherapee.tif", "_RawTherapee_linear.tif"))]
+    already_there = [p for p in proxies if p.exists()]
     try:
-        from image_io import imread
+        linear = pr.Image(str(dng_path)).lineardata
+    finally:
+        for p in proxies:
+            if p not in already_there and p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    if linear is None:
+        return None
+    linear = np.asarray(linear, dtype=np.float32)
+    if band == "NIR":
+        linear = linear.mean(axis=2)
+    return np.ascontiguousarray(linear)
 
-        # Get VIS and NIR ranges from flight_timeline.json
-        vis_range, nir_range = get_vis_nir_ranges(mission_path)
-        if vis_range is None or nir_range is None:
-            logging.error("❌ Cannot read VIS/NIR ranges")
-            return {}
 
-        # ArUco detector
-        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        detector = cv2.aruco.ArucoDetector(aruco_dict, cv2.aruco.DetectorParameters())
-
-        results = {}
-        profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
-        rt_path = require_tool("RAWTHERAPEEPATH")
-
-        # ========== Process VIS images ==========
-        logging.info(f"🔍 Detecting ArUco ID0 in VIS: {vis_range[0]:04d}-{vis_range[1]:04d}")
-        aerial_photo_vis = mission_path / "AerialPhotography" / "VIS"
-
-        for vis_num in range(vis_range[0], vis_range[1] + 1):
-            try:
-                vis_file = aerial_photo_vis / f"VIS_{vis_num:04d}.dng"
-                if not vis_file.exists():
-                    continue
-
-                # Create JPEG for detection
-                jpeg_path = vis_file.parent / f"VIS_{vis_num:04d}_aruco.jpg"
-                if not jpeg_path.exists():
-                    cmd = [rt_path, "-t", "-j95", "-o", str(jpeg_path), "-p", str(profile), "-c", str(vis_file)]
-                    subprocess.call(cmd, env=rawtherapee_environment(None),
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-                # Load and detect
-                img = imread(str(jpeg_path), cv2.IMREAD_COLOR)
-                if img is None:
-                    logging.debug(f"  Cannot read {vis_file.name}")
-                    continue
-
-                corners, ids, _ = detector.detectMarkers(img)
-
-                # Key with VIS prefix to avoid collisions
-                key = f"aruco_VIS_{vis_num:04d}"
-
-                if ids is None:
-                    results[key] = {f"band_{b}": {"detected": False} for b in range(4)}
-                    continue
-
-                # Find ID0
-                id0_found = False
-                for corner, mid in zip(corners, ids.flatten()):
-                    if mid == 0:
-                        corners_arr = corner.reshape((4, 2))
-                        center = np.mean(corners_arr, axis=0)
-                        detection = {"detected": True, "center": center.tolist(), "corners": corners_arr.tolist()}
-                        results[key] = {f"band_{b}": detection for b in range(4)}
-                        logging.debug(f"  ✓ VIS_{vis_num:04d} ID0 at ({center[0]:.0f}, {center[1]:.0f})")
-                        id0_found = True
-                        break
-
-                if not id0_found:
-                    results[key] = {f"band_{b}": {"detected": False} for b in range(4)}
-
-            except Exception as e:
-                logging.debug(f"  Error VIS_{vis_num:04d}: {e}")
-                continue
-
-        # ========== Process NIR images ==========
-        logging.info(f"🔍 Detecting ArUco ID0 in NIR: {nir_range[0]:04d}-{nir_range[1]:04d}")
-        aerial_photo_nir = mission_path / "AerialPhotography" / "NIR"
-
-        for nir_num in range(nir_range[0], nir_range[1] + 1):
-            try:
-                nir_file = aerial_photo_nir / f"NIR_{nir_num:04d}.dng"
-                if not nir_file.exists():
-                    continue
-
-                # Create JPEG for detection
-                jpeg_path = nir_file.parent / f"NIR_{nir_num:04d}_aruco.jpg"
-                if not jpeg_path.exists():
-                    cmd = [rt_path, "-t", "-j95", "-o", str(jpeg_path), "-p", str(profile), "-c", str(nir_file)]
-                    subprocess.call(cmd, env=rawtherapee_environment(None),
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-                # Load and detect
-                img = imread(str(jpeg_path), cv2.IMREAD_COLOR)
-                if img is None:
-                    logging.debug(f"  Cannot read {nir_file.name}")
-                    continue
-
-                corners, ids, _ = detector.detectMarkers(img)
-
-                # Key with NIR prefix to avoid collisions
-                key = f"aruco_NIR_{nir_num:04d}"
-
-                if ids is None:
-                    results[key] = {f"band_{b}": {"detected": False} for b in range(4)}
-                    continue
-
-                # Find ID0
-                id0_found = False
-                for corner, mid in zip(corners, ids.flatten()):
-                    if mid == 0:
-                        corners_arr = corner.reshape((4, 2))
-                        center = np.mean(corners_arr, axis=0)
-                        detection = {"detected": True, "center": center.tolist(), "corners": corners_arr.tolist()}
-                        results[key] = {f"band_{b}": detection for b in range(4)}
-                        logging.debug(f"  ✓ NIR_{nir_num:04d} ID0 at ({center[0]:.0f}, {center[1]:.0f})")
-                        id0_found = True
-                        break
-
-                if not id0_found:
-                    results[key] = {f"band_{b}": {"detected": False} for b in range(4)}
-
-            except Exception as e:
-                logging.debug(f"  Error NIR_{nir_num:04d}: {e}")
-                continue
-
-        logging.info(f"✓ Detection complete: {len(results)} images processed (VIS + NIR)")
-        return results
-
+def _exposure_factor(dng_path: Path) -> Optional[float]:
+    """EXIF exposure factor (t * ISO / 100 / N^2) of a DNG, from the .exif file next to it; None if unreadable."""
+    try:
+        from spectral_balance import exif_exposure_factor
+        with open(dng_path.with_suffix(".exif"), "r", encoding="utf-8") as f:
+            exif = json.load(f)
+        return float(exif_exposure_factor(exif))
     except Exception as e:
-        logging.error(f"❌ Error detecting ArUco: {e}", exc_info=True)
-        return {}
+        logging.warning(f"{dng_path.name}: exposure factor unavailable ({e}), image not normalised")
+        return None
 
 
-
-def extract_aruco_square_values(band: np.ndarray, square_centers: np.ndarray) -> Optional[Dict]:
-    """
-    Extract pixel values from ArUco checkerboard squares.
-
-    For each of 16 squares in the ArUco marker, samples pixels around the center
-    and classifies them as black or white based on intensity.
-
-    Parameters:
-      band: Single-band image (H x W) - uint16 or uint8
-      square_centers: 16x2 array of square center points
-
-    Returns:
-      Dict with extraction results (black/white statistics), or None if error
-    """
-    try:
-        if square_centers.shape[0] != 16:
-            logging.warning(f"Expected 16 square centers, got {square_centers.shape[0]}")
+def _sample_cells(plane: np.ndarray, centers: np.ndarray) -> Optional[np.ndarray]:
+    """Mean of the (2*_SAMPLE_HALF+1)^2 neighbourhood of each center, on the full scale (0-65535)."""
+    values = []
+    for cx, cy in centers:
+        x, y = int(round(float(cx))), int(round(float(cy)))
+        patch = plane[max(0, y - _SAMPLE_HALF):y + _SAMPLE_HALF + 1, max(0, x - _SAMPLE_HALF):x + _SAMPLE_HALF + 1]
+        if patch.size == 0:
             return None
+        values.append(float(patch.mean()) * _FULL_SCALE)
+    return np.array(values)
 
-        # Extract pixel values at each square center
-        square_values = []
-        for cx, cy in square_centers:
-            x, y = int(cx), int(cy)
-            # Sample 5x5 neighborhood around center
-            x_start = max(0, x - 2)
-            x_end = min(band.shape[1], x + 3)
-            y_start = max(0, y - 2)
-            y_end = min(band.shape[0], y + 3)
 
-            sample = band[y_start:y_end, x_start:x_end]
-            if sample.size > 0:
-                mean_val = sample.mean()
-                square_values.append(float(mean_val))
-            else:
-                logging.warning(f"Empty sample at ({cx:.1f}, {cy:.1f})")
-                return None
+def _measure_image(dng_path: Path, band: str, work_dir: Path, camera: str,
+                   dictionary_name: str, marker_id: int, pattern: np.ndarray):
+    """
+    Detect the marker in one image and measure its black and white squares in every band.
 
-        if len(square_values) < 16:
-            logging.warning(f"Could not sample all 16 squares: got {len(square_values)}")
-            return None
+    Returns (entry, gray, centers): entry is the record saved in phase_3_3_results.json (with "detected",
+    and "bands" when the measure was done, or "error"), gray the undistorted detection image and centers
+    the 16 centers (None if the marker was not found), both for the check image.
+    """
+    entry: Dict = {"file": dng_path.name, "detected": False}
+    jpeg = _develop_detection_jpeg(dng_path, work_dir)
+    if jpeg is None:
+        entry["error"] = "detection JPEG could not be developed"
+        return entry, None, None
+    from image_io import imread
+    bgr = imread(str(jpeg), cv2.IMREAD_COLOR)
+    if bgr is None:
+        entry["error"] = "detection JPEG could not be read"
+        return entry, None, None
+    gray = _undistort(_detection_gray(bgr, band), camera)
+    corners = _detect_marker(gray, dictionary_name, marker_id)
+    if corners is None:
+        entry["error"] = f"marker {marker_id} not detected"
+        return entry, gray, None
+    centers = locate_aruco_checkerboard_squares(corners)
+    entry.update({"detected": True, "center": corners.mean(axis=0).tolist(), "corners": corners.tolist()})
 
-        # Classify into black and white by intensity
-        # For a checkerboard, half should be dark (black) and half bright (white)
-        square_values_sorted = sorted(enumerate(square_values), key=lambda x: x[1])
+    linear = _load_linear_bands(dng_path, band)
+    if linear is None:
+        entry["error"] = "linear bands could not be developed"
+        return entry, gray, centers
+    if linear.shape[:2] != gray.shape[:2]:
+        # The bijection between the detection image and the linear image is lost: no measure
+        entry["error"] = f"geometry differs: detection {gray.shape[:2]}, linear {linear.shape[:2]}"
+        return entry, gray, centers
+    linear = _undistort(linear, camera)
+    planes = {0: linear[:, :, 0], 1: linear[:, :, 1], 2: linear[:, :, 2]} if band == "VIS" else {3: linear}
 
-        # Indices 0-7 are darkest (black), 8-15 are brightest (white)
-        black_indices = [idx for idx, _ in square_values_sorted[:8]]
-        white_indices = [idx for idx, _ in square_values_sorted[8:]]
-
-        black_vals = [square_values[i] for i in black_indices]
-        white_vals = [square_values[i] for i in white_indices]
-
-        result = {
-            "success": True,
-            "square_count": 16,
-            "square_values": square_values,
-            "black_indices": black_indices,
-            "white_indices": white_indices,
-            "black_mean": float(np.mean(black_vals)),
-            "white_mean": float(np.mean(white_vals)),
-            "black_std": float(np.std(black_vals)),
-            "white_std": float(np.std(white_vals)),
+    entry["exposure_factor"] = _exposure_factor(dng_path)
+    entry["bands"] = {}
+    for band_idx, plane in planes.items():
+        values = _sample_cells(plane, centers)
+        if values is None:
+            entry["error"] = "square outside the image"
+            entry.pop("bands")
+            return entry, gray, centers
+        white, black = values[pattern], values[~pattern]
+        entry["bands"][f"band_{band_idx}"] = {
+            "white_mean": float(white.mean()), "white_std": float(white.std()), "white_max": float(white.max()),
+            "black_mean": float(black.mean()), "black_std": float(black.std()),
         }
+    return entry, gray, centers
 
-        logging.info(f"ArUco squares: black={np.mean(black_vals):.1f}±{np.std(black_vals):.1f}, "
-                    f"white={np.mean(white_vals):.1f}±{np.std(white_vals):.1f}")
 
-        return result
-
-    except Exception as e:
-        logging.error(f"Error extracting ArUco square values: {e}")
-        return None
-
+def _save_check_image(check_dir: Path, band: str, number: str, gray: np.ndarray,
+                      corners: Optional[list], centers: Optional[np.ndarray]) -> bool:
     """
-    Locate centers of 4x4 black/white squares in bib calibration pattern.
-
-    Uses adaptive thresholding and contour detection to find the 16 squares
-    of a 4x4_50 checkerboard pattern within the ROI.
-
-    Parameters:
-      band: Single-band image (H x W)
-      bib_roi: (x, y, w, h) region of interest
-
-    Returns:
-      Nx2 array of square centers (x, y), or None if detection fails
+    One check image per image, drawn on the undistorted gray image used for the detection: red frame and
+    red target on the marker, light-blue crosses on the 16 measured squares ("NO DETECTION" otherwise).
     """
-    try:
-        x, y, w, h = bib_roi
-
-        # Extract ROI
-        roi = band[y:y+h, x:x+w]
-
-        # Normalize to 0-255 for processing
-        if roi.dtype == np.uint16:
-            gray = (roi.astype(np.float32) / 256).astype(np.uint8)
-        else:
-            gray = roi.astype(np.uint8)
-
-        adaptive_thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                                 cv2.THRESH_BINARY, 51, 2)
-
-        # Find contours
-        contours, _ = cv2.findContours(adaptive_thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-
-        if len(contours) < 16:
-            logging.warning(f"Found {len(contours)} contours, expected ~16 for 4x4 bib")
-            return None
-
-        # Get centers of largest contours (the actual squares)
-        centers = []
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if area > 50:  # Minimum size for valid square
-                M = cv2.moments(contour)
-                if M["m00"] != 0:
-                    cx = int(M["m10"] / M["m00"]) + x
-                    cy = int(M["m01"] / M["m00"]) + y
-                    centers.append([cx, cy])
-
-        # Sort centers in grid order (top-left to bottom-right)
-        if len(centers) >= 16:
-            centers = sorted(centers, key=lambda p: (p[1], p[0]))[:16]
-            return np.array(centers, dtype=np.float32)
-
-        return None
-
-    except Exception as e:
-        logging.warning(f"Error finding bib squares: {e}")
-        return None
+    from image_io import imwrite
+    picture = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    if corners is not None and centers is not None:
+        cx, cy = int(np.mean([c[0] for c in corners])), int(np.mean([c[1] for c in corners]))
+        cv2.polylines(picture, [np.array(corners, dtype=np.int32)], True, (0, 0, 255), 3)
+        cv2.circle(picture, (cx, cy), 10, (0, 0, 255), 3)
+        cv2.line(picture, (cx - 20, cy), (cx + 20, cy), (0, 0, 255), 2)
+        cv2.line(picture, (cx, cy - 20), (cx, cy + 20), (0, 0, 255), 2)
+        for sx, sy in centers:
+            sx, sy = int(round(float(sx))), int(round(float(sy)))
+            cv2.line(picture, (sx - 5, sy), (sx + 5, sy), (255, 255, 0), 1)
+            cv2.line(picture, (sx, sy - 5), (sx, sy + 5), (255, 255, 0), 1)
+            cv2.circle(picture, (sx, sy), 3, (255, 255, 0), 1)
+    else:
+        cv2.putText(picture, "NO DETECTION", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+    return bool(imwrite(str(check_dir / f"{band}_{number}_radiometric.jpg"), picture))
 
 
-def extract_bib_pixel_values(band: np.ndarray, bib_roi: Tuple[int, int, int, int],
-                            aruco_center: Tuple[float, float]) -> Optional[Dict]:
+def compute_radiometric_lines(entries: Dict[str, Dict]) -> Tuple[Dict, Dict]:
     """
-    Extract pixel values from bib calibration pattern in a single band.
+    Radiometric line Y = a * X + b of each band (band_0, 1, 2 = R, G, B; band_3 = NIR) from the measures of
+    _measure_image(): X is the pixel value on the full scale (0-65535) of the linear band normalised by the
+    exposure, Y the reflectance.
 
-    Locate 4x4 bib pattern and extract mean pixel values from black and white squares.
+    Per band, each image gives the mean value of its black squares and of its white squares, normalised by
+    the exposure factor to the median factor of the images of the same camera. The line is the least-squares
+    fit of the pixel values on the reflectances of the squares (the reflectance is exact, the pixel value is
+    the noisy one), then inverted. Having only two reflectances (black, white), it goes through the mean black
+    and the mean white; a third reflectance would make it a real compromise.
 
-    Parameters:
-      band: Single-band image (H x W) - uint16 or uint8
-      bib_roi: (x, y, w, h) region of interest
-      aruco_center: (cx, cy) center of ArUco ID0 for reference
+    "disperstion" (spelling kept: it is the key of radiometric_line.json) is the standard deviation, in
+    reflectance, of the black and white values from one image to the next: a * sqrt((s_black^2 + s_white^2) / 2).
 
-    Returns:
-      Dict with extraction results for the band, or None if error
+    Returns (lines, reference): the lines per band and the reference exposure factor per camera.
     """
-    try:
-        # Find bib square centers in this band
-        centers = find_bib_square_centers(band, bib_roi)
-        if centers is None:
-            logging.warning(f"Could not locate bib squares in ROI {bib_roi}")
-            return None
+    import config
 
-        # Extract pixel values at each square center
-        square_values = []
-        for cx, cy in centers:
-            # Sample 3x3 neighborhood around center
-            x, y = int(cx), int(cy)
-            sample = band[max(0, y-1):min(band.shape[0], y+2),
-                         max(0, x-1):min(band.shape[1], x+2)]
-            if sample.size > 0:
-                mean_val = sample.mean()
-                square_values.append(float(mean_val))
-
-        if len(square_values) < 16:
-            logging.warning(f"Found only {len(square_values)} square values, expected 16")
-            return None
-
-        # Compute black/white statistics
-        square_values.sort()
-        black_squares = square_values[:8]  # Darker 8
-        white_squares = square_values[8:]  # Lighter 8
-
-        result = {
-            "success": True,
-            "centers": centers.tolist(),
-            "black_mean": float(np.mean(black_squares)),
-            "white_mean": float(np.mean(white_squares)),
-            "black_std": float(np.std(black_squares)),
-            "white_std": float(np.std(white_squares)),
-        }
-
-        logging.info(f"Bib extraction: black={np.mean(black_squares):.1f}, "
-                    f"white={np.mean(white_squares):.1f}")
-
-        return result
-
-    except Exception as e:
-        logging.error(f"Error extracting bib values: {e}")
-        return None
-
-
-def locate_bib_in_quadruplets(mission_path: Path, aruco_detections: Dict) -> Dict[str, Dict]:
-    """
-    Extract radiometric calibration from ArUco checkerboard squares.
-
-    For each detected ArUco ID0, locates the 16 squares of the 4x4 checkerboard
-    and extracts black/white pixel values from each band.
-    Handles both VIS (aruco_VIS_NNNN) and NIR (aruco_NIR_ZZZZ) keys.
-
-    Parameters:
-      mission_path: Path to mission
-      aruco_detections: Results from detect_aruco_id0_in_quadruplets()
-                       Must include "corners" for each detection
-
-    Returns:
-      Dict mapping key → extraction results per band
-    """
-    mission_path = Path(mission_path)
-
-    try:
-        from image_io import imread
-
-        aruco_folder = mission_path / "Synchro" / "aruco_quadruplets"
-        results = {}
-
-        logging.info(f"Extracting ArUco checkerboard values from {len(aruco_detections)} images")
-
-        for key, detections in aruco_detections.items():
-            try:
-                # Parse key: aruco_VIS_NNNN or aruco_NIR_ZZZZ
-                if key.startswith("aruco_VIS_"):
-                    is_vis = True
-                    num_str = key.replace("aruco_VIS_", "")
-                elif key.startswith("aruco_NIR_"):
-                    is_vis = False
-                    num_str = key.replace("aruco_NIR_", "")
-                else:
-                    logging.warning(f"Unknown key format: {key}")
+    cameras = {
+        "VIS": ((0, 1, 2), config.ARUCO_BLACK_REFLECTANCE_VIS, config.ARUCO_WHITE_REFLECTANCE_VIS),
+        "NIR": ((3,), config.ARUCO_BLACK_REFLECTANCE_NIR, config.ARUCO_WHITE_REFLECTANCE_NIR),
+    }
+    lines: Dict[str, Dict] = {}
+    reference: Dict[str, Optional[float]] = {}
+    for camera, (band_indexes, ref_black, ref_white) in cameras.items():
+        usable = [e for key, e in entries.items() if key.startswith(camera + "_") and e.get("bands")]
+        factors = [e["exposure_factor"] for e in usable if e.get("exposure_factor")]
+        reference[camera] = float(np.median(factors)) if factors else None
+        for band_idx in band_indexes:
+            name = f"band_{band_idx}"
+            blacks, whites, saturated = [], [], 0
+            for e in usable:
+                measure = e["bands"].get(name)
+                if not measure:
                     continue
-
-                # Find ArUco corners and center from detection
-                aruco_corners = None
-                aruco_center = None
-
-                for band_key, band_result in detections.items():
-                    if band_result.get("detected"):
-                        corners = band_result.get("corners")
-                        center = band_result.get("center")
-                        if corners and center:
-                            aruco_corners = np.array(corners, dtype=np.float32)
-                            aruco_center = tuple(center)
-                            break
-
-                if aruco_corners is None or aruco_center is None:
-                    logging.warning(f"{key}: No ArUco detected, skipping extraction")
-                    results[key] = {"error": "No ArUco reference"}
-                    continue
-
-                # Locate the 16 checkerboard squares from ArUco corners
-                square_centers = locate_aruco_checkerboard_squares(aruco_corners)
-                if square_centers is None or len(square_centers) != 16:
-                    logging.error(f"{key}: Failed to locate 16 checkerboard squares")
-                    results[key] = {"error": "Failed to locate checkerboard"}
-                    continue
-
-                logging.debug(f"{key}: Located 16 checkerboard squares")
-
-                # Load per-band TIF and extract values for each band
-                band_results = {}
-
-                if is_vis:
-                    # VIS: Extract from R, G, B bands
-                    for band_idx, band_name in enumerate(["R", "G", "B"]):
-                        band_tif_name = f"aruco_{num_str}_{band_name}.tif"
-                        band_path = aruco_folder / band_tif_name
-
-                        if not band_path.exists():
-                            logging.warning(f"Cannot find {band_tif_name}")
-                            continue
-
-                        band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
-                        if band is None:
-                            logging.warning(f"Cannot read {band_tif_name}")
-                            continue
-
-                        # Extract ArUco square values from this band
-                        square_values = extract_aruco_square_values(band, square_centers)
-                        if square_values:
-                            band_results[f"band_{band_idx}"] = square_values
-                        else:
-                            logging.warning(f"{key} {band_name}: Extraction failed")
-                else:
-                    # NIR: Extract from NIR band only
-                    band_tif_name = f"aruco_{num_str}_NIR.tif"
-                    band_path = aruco_folder / band_tif_name
-
-                    if not band_path.exists():
-                        logging.warning(f"Cannot find {band_tif_name}")
-                        results[key] = {"error": f"File not found: {band_tif_name}"}
-                        continue
-
-                    band = imread(str(band_path), cv2.IMREAD_UNCHANGED)
-                    if band is None:
-                        logging.warning(f"Cannot read {band_tif_name}")
-                        results[key] = {"error": "Cannot read NIR TIF"}
-                        continue
-
-                    # Extract ArUco square values from NIR band
-                    square_values = extract_aruco_square_values(band, square_centers)
-                    if square_values:
-                        band_results["band_3"] = square_values
-                    else:
-                        logging.warning(f"{key}: Extraction failed")
-
-                if band_results:
-                    results[key] = band_results
-                else:
-                    results[key] = {"error": "No band data extracted"}
-
-            except Exception as e:
-                logging.warning(f"{key}: {e}")
-                results[key] = {"error": str(e)}
+                factor = e.get("exposure_factor")
+                gain = reference[camera] / factor if (reference[camera] and factor) else 1.0
+                blacks.append(measure["black_mean"] * gain)
+                whites.append(measure["white_mean"] * gain)
+                saturated += int(measure["white_max"] >= _SATURATION * _FULL_SCALE)
+            if not blacks:
+                logging.warning(f"{name}: no valid measurement")
+                lines[name] = {"error": "No data"}
                 continue
-
-        logging.info(f"Checkerboard extraction complete: {len(results)} images processed")
-        return results
-
-    except Exception as e:
-        logging.error(f"Error extracting checkerboard values: {e}")
-        return {}
-
-
-def compute_radiometric_calibration(mission_path: Path, bib_extractions: Dict) -> Optional[Dict]:
-    """
-    Compute radiometric calibration factors from averaged bib measurements.
-
-    Averages black/white square values across all synchro images to establish
-    radiometric reference calibration factors per band.
-
-    Parameters:
-      mission_path: Path to mission
-      bib_extractions: Results from locate_bib_in_quadruplets()
-
-    Returns:
-      Dict with per-band calibration factors (reference black/white values),
-      or None if error
-    """
-    try:
-        results = {}
-        band_data = {f"band_{i}": [] for i in range(4)}
-
-        # Collect all measurements
-        for tif_name, extraction in bib_extractions.items():
-            if extraction.get("error"):
-                logging.debug(f"Skipping {tif_name}: {extraction['error']}")
+            x_black, x_white = float(np.mean(blacks)), float(np.mean(whites))
+            if x_white - x_black < 1.0:
+                logging.error(f"{name}: white and black too close, cannot compute the line")
+                lines[name] = {"error": "White/black too close"}
                 continue
-
-            for band_name in band_data.keys():
-                if band_name in extraction:
-                    band_info = extraction[band_name]
-                    if band_info.get("success"):
-                        band_data[band_name].append({
-                            "black": band_info.get("black_mean", 0),
-                            "white": band_info.get("white_mean", 0),
-                            "black_std": band_info.get("black_std", 0),
-                            "white_std": band_info.get("white_std", 0),
-                        })
-
-        # Compute calibration per band
-        for band_name, measurements in band_data.items():
-            if len(measurements) == 0:
-                logging.warning(f"{band_name}: No valid measurements")
-                results[band_name] = {"error": "No data"}
-                continue
-
-            black_vals = [m["black"] for m in measurements]
-            white_vals = [m["white"] for m in measurements]
-
-            cal = {
-                "num_samples": len(measurements),
-                "black_mean": float(np.mean(black_vals)),
-                "black_std": float(np.std(black_vals)),
-                "white_mean": float(np.mean(white_vals)),
-                "white_std": float(np.std(white_vals)),
-                "white_black_ratio": float(np.mean(white_vals) / (np.mean(black_vals) + 1e-6))
+            reflectances = np.tile([ref_black, ref_white], len(blacks))
+            pixels = np.column_stack([blacks, whites]).ravel()
+            slope, offset = np.polyfit(reflectances, pixels, 1)          # pixel = slope * reflectance + offset
+            a, b = 1.0 / slope, -offset / slope                          # reflectance = a * pixel + b
+            dispersion = a * np.sqrt((np.std(blacks) ** 2 + np.std(whites) ** 2) / 2)
+            lines[name] = {
+                "success": True,
+                "a": float(a), "b": float(b), "disperstion": float(dispersion),
+                "x_black": x_black, "x_white": x_white,
+                "ref_black": float(ref_black), "ref_white": float(ref_white),
+                "num_samples": len(blacks),
+                "saturated_white_images": saturated,
             }
-
-            results[band_name] = cal
-
-            logging.info(f"{band_name}: {cal['num_samples']} samples, "
-                        f"black={cal['black_mean']:.1f}±{cal['black_std']:.1f}, "
-                        f"white={cal['white_mean']:.1f}±{cal['white_std']:.1f}, "
-                        f"ratio={cal['white_black_ratio']:.2f}")
-
-        return results
-
-    except Exception as e:
-        logging.error(f"Error computing calibration: {e}")
-        return None
+            logging.info(f"{name}: Y = {a:.8f}*X + {b:.4f}, disperstion={dispersion:.4f} "
+                         f"({len(blacks)} images, {saturated} with saturated white)")
+    return lines, reference
 
 
-def save_aruco_calibration_results(mission_path: Path,
-                                   aruco_detections: Dict,
-                                   bib_extractions: Dict,
-                                   calibration: Dict) -> bool:
+def save_radiometric_results(mission_path: Path, entries: Dict[str, Dict], lines: Dict, reference: Dict,
+                             settings: Dict) -> bool:
     """
-    Save Phase 3.3 ArUco calibration results to mission folder.
-
-    Parameters:
-      mission_path: Path to mission
-      aruco_detections: Results from detect_aruco_id0_in_quadruplets()
-      bib_extractions: Results from locate_bib_in_quadruplets()
-      calibration: Results from compute_radiometric_calibration()
-
-    Returns:
-      True if saved successfully
+    Save the Phase 3.3 results in Synchro/aruco_calibration_results:
+      radiometric_line.json   the lines (the useful result)
+      phase_3_3_results.json  the detail: the measure of every image
     """
     try:
+        import datetime
         output_dir = mission_path / "Synchro" / "aruco_calibration_results"
         output_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().isoformat()
 
-        results_summary = {
-            "mission": str(mission_path),
-            "timestamp": __import__("datetime").datetime.now().isoformat(),
-            "phase": "3.3",
-            "aruco_detections": aruco_detections,
-            "bib_extractions": bib_extractions,
-            "radiometric_calibration": calibration
+        lines_doc = {
+            "mission": str(mission_path), "timestamp": stamp, "phase": "3.3",
+            "scale": "X = 65535 * linear band normalised by the exposure factor; Y = reflectance",
+            "exposure_reference_factor": reference,
+            "radiometric_lines": lines,
         }
+        with open(output_dir / "radiometric_line.json", "w", encoding="utf-8") as f:
+            json.dump(lines_doc, f, indent=2, default=str)
 
-        output_file = output_dir / "phase_3_3_results.json"
-        with open(output_file, 'w', encoding='utf-8') as f:
-            json.dump(results_summary, f, indent=2, default=str)
-
-        logging.info(f"Saved calibration results to {output_file}")
+        detail_doc = {
+            "mission": str(mission_path), "timestamp": stamp, "phase": "3.3",
+            "settings": settings, "images": entries,
+        }
+        with open(output_dir / "phase_3_3_results.json", "w", encoding="utf-8") as f:
+            json.dump(detail_doc, f, indent=2, default=str)
+        logging.info(f"Saved radiometric results in {output_dir}")
         return True
-
     except Exception as e:
-        logging.error(f"Error saving results: {e}")
+        logging.error(f"Error saving radiometric results: {e}")
         return False
 
 
 def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Optional[Dict]:
     """
-    Execute complete Phase 3.3 ArUco calibration pipeline.
+    Phase 3.3: radiometric lines of the four bands from the ArUco target of the synchronisation images
+    (see the header of this section for the principle).
 
-    Orchestrates all Étapes 2-5:
-    2. Create TIF quadruplets
-    3. Detect ArUco ID0
-    4. Extract bib square values
-    5. Compute radiometric calibration
+    For each VIS and NIR image of the synchronisation window (flight_timeline.json, "confirmed"):
+      detection of the marker in the undistorted gray image, check image in Synchro/radiometric_check,
+      measure of its 16 squares in the linear bands, then lines computed over all the images.
 
     Parameters:
       mission_path: Path to mission
       progress_callback: Optional function(message, percent) for progress updates
 
     Returns:
-      Combined results dict, or None if error
+      Dict with "images" (the measure of every image), "radiometric_lines" and "exposure_reference_factor",
+      or None if no image could be measured.
     """
     mission_path = Path(mission_path)
 
@@ -1465,74 +952,79 @@ def run_phase_3_3_pipeline(mission_path: Path, progress_callback=None) -> Option
         logging.info(msg)
 
     try:
+        import config
+
         progress("=" * 60)
-        progress("Phase 3.3 ArUco Calibration Pipeline")
+        progress("Phase 3.3 Radiometric lines (ArUco target)")
         progress(f"Mission: {mission_path.name}")
         progress("=" * 60)
 
-        # Étape 2: Create TIF files from VIS and NIR
-        progress("\n📊 Étape 2: Creating TIF files (VIS + NIR)...")
-        result = create_aruco_quadruplets(mission_path)
-        if result is None:
-            progress("❌ Error creating TIF files - cannot continue")
+        vis_range, nir_range = get_vis_nir_ranges(mission_path)
+        if vis_range is None or nir_range is None:
+            progress("❌ Cannot read the VIS/NIR synchronisation ranges from flight_timeline.json")
             return None
 
-        created_vis, created_nir = result
-        if created_vis == 0 and created_nir == 0:
-            progress("❌ No TIF files created - cannot continue")
+        marker_id = int(config.ARUCO_RADIOMETRIC_MARKER_ID)
+        dictionary_name = str(config.ARUCO_RADIOMETRIC_DICTIONARY)
+        pattern = _marker_cell_pattern(dictionary_name, marker_id)
+        progress(f"Target: ArUco {dictionary_name} ID {marker_id} ({int(pattern.sum())} white and "
+                 f"{int((~pattern).sum())} black squares)")
+
+        work_dir = mission_path / "Synchro" / "radiometric_jpeg"
+        check_dir = mission_path / "Synchro" / "radiometric_check"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        check_dir.mkdir(parents=True, exist_ok=True)
+
+        aerial = mission_path / "AerialPhotography"
+        jobs = []
+        for band, (first, last), camera in (("VIS", vis_range, config.VIS_CAMERA), ("NIR", nir_range, config.NIR_CAMERA)):
+            for number in range(first, last + 1):
+                dng_path = aerial / band / f"{band}_{number:04d}.dng"
+                if dng_path.exists():
+                    jobs.append((band, f"{number:04d}", dng_path, camera))
+        if not jobs:
+            progress("❌ No synchronisation image found in AerialPhotography")
             return None
 
-        progress(f"✓ Étape 2 complete: {created_vis} VIS + {created_nir} NIR TIF files created", 25)
+        entries: Dict[str, Dict] = {}
+        for index, (band, number, dng_path, camera) in enumerate(jobs):
+            progress(f"Radiometric detection: {band} {number} ({index + 1}/{len(jobs)})", int(5 + 85 * index / len(jobs)))
+            try:
+                entry, gray, centers = _measure_image(dng_path, band, work_dir, camera,
+                                                      dictionary_name, marker_id, pattern)
+            except Exception as e:
+                logging.error(f"{band} {number}: {e}", exc_info=True)
+                entry, gray, centers = {"file": dng_path.name, "detected": False, "error": str(e)}, None, None
+            entries[f"{band}_{number}"] = entry
+            if gray is not None:
+                _save_check_image(check_dir, band, number, gray, entry.get("corners"), centers)
+            if entry.get("error"):
+                progress(f"⚠ {band} {number}: {entry['error']}")
 
-        # Étape 3: Detect ArUco
-        progress("\n🔍 Étape 3: Detecting ArUco ID0...")
-        aruco_detections = detect_aruco_id0_in_quadruplets(mission_path)
-        if not aruco_detections:
-            progress("❌ No ArUco detections found")
+        measured = sum(1 for e in entries.values() if e.get("bands"))
+        if measured == 0:
+            progress("❌ The target could not be measured on any image")
             return None
+        progress(f"✓ Target measured on {measured} of {len(jobs)} images", 92)
 
-        progress(f"✓ Étape 3 complete: {len(aruco_detections)} quadruplets analyzed", 50)
+        lines, reference = compute_radiometric_lines(entries)
+        for name, line in lines.items():
+            if line.get("saturated_white_images"):
+                progress(f"⚠ {name}: white squares saturated on {line['saturated_white_images']} image(s)")
+        settings = {
+            "marker_dictionary": dictionary_name, "marker_id": marker_id,
+            "vis_camera": config.VIS_CAMERA, "nir_camera": config.NIR_CAMERA,
+            "vis_range": list(vis_range), "nir_range": list(nir_range),
+            "square_sample": f"{2 * _SAMPLE_HALF + 1}x{2 * _SAMPLE_HALF + 1} pixels",
+        }
+        save_radiometric_results(mission_path, entries, lines, reference, settings)
 
-        # Save diagnostic images
-        progress("\n📸 Saving diagnostic images...")
-        save_aruco_diagnostic_images(mission_path, aruco_detections)
-        progress("✓ Diagnostic images saved to Check_ARUCO/", 60)
-
-        # Étape 4: Extract bib
-        progress("\n📐 Étape 4: Extracting bib square values...")
-        bib_extractions = locate_bib_in_quadruplets(mission_path, aruco_detections)
-        if not bib_extractions:
-            progress("❌ No bib extractions found")
-            return None
-
-        progress(f"✓ Étape 4 complete: {len(bib_extractions)} quadruplets processed", 75)
-
-        # Étape 5: Compute calibration
-        progress("\n📈 Étape 5: Computing radiometric calibration...")
-        calibration = compute_radiometric_calibration(mission_path, bib_extractions)
-        if not calibration:
-            progress("❌ Calibration computation failed")
-            return None
-
-        progress("✓ Étape 5 complete: Calibration computed", 85)
-
-        # Save results
-        progress("\n💾 Saving results...")
-        save_aruco_calibration_results(mission_path, aruco_detections, bib_extractions, calibration)
-
-        progress("\n" + "=" * 60)
+        progress("=" * 60)
         progress("✓ Phase 3.3 Pipeline Complete")
         progress("=" * 60, 100)
-
-        return {
-            "created_vis": created_vis,
-            "created_nir": created_nir,
-            "aruco_detections": aruco_detections,
-            "bib_extractions": bib_extractions,
-            "radiometric_calibration": calibration
-        }
+        return {"images": entries, "radiometric_lines": lines, "exposure_reference_factor": reference}
 
     except Exception as e:
         progress(f"❌ Pipeline error: {e}")
-        logging.error(f"Pipeline error details:", exc_info=True)
+        logging.error("Pipeline error details:", exc_info=True)
         return None

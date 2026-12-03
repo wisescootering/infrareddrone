@@ -88,6 +88,7 @@ import IRD_Interactive_ArUco as Aru
 from IRD_Interactive_workers import ArucoWorker
 from IRD_Interactive_workers import TimeShiftWorker
 from IRD_Interactive_workers import ImagePairingWorker
+from IRD_Interactive_workers import Phase33Worker
 import flight_timeline as FT
 import config
 import IRD_Interactive_look as Look
@@ -1044,46 +1045,57 @@ class DialogSynchroAruco(QDialog):
         except Exception as e:
             self._log(f"Infrared survey window not updated: {e}")
 
-        # Phase 3.3: Run complete ArUco calibration pipeline
-        try:
-            from aruco_calibration import run_phase_3_3_pipeline
+        # Phase 3.3: Run complete ArUco calibration pipeline in a worker
+        self.timeshift_plot_label.setText("Radiometric detection in progress...")
+        self.progress_label.setText("Radiometric detection: Extracting ArUco references...")
 
-            # Reset progress bar for radiometric calibration (indeterminate mode)
-            self.progress_bar.setRange(0, 0)  # Indeterminate mode (spinner)
-            self.progress_label.setText("Radiometric calibration: Extracting ArUco references...")
+        # Indeterminate progress bar (spinner animation)
+        self.progress_bar.setRange(0, 0)  # Spinner mode
 
-            def phase33_progress(message: str, percent=None):
-                """Callback to display radiometric calibration progress."""
-                self._log(message)
-                # Note: percent values are ignored for indeterminate progress bar
+        # Create and start the Phase 3.3 worker
+        self.phase33_worker = Phase33Worker(Path(self.folderMissionPath))
 
-            pipeline_result = run_phase_3_3_pipeline(Path(self.folderMissionPath), phase33_progress)
+        # Connect worker signals
+        self.phase33_worker.signals.stage.connect(self._on_phase33_stage)
+        self.phase33_worker.signals.finished.connect(self._on_phase33_finished)
+        self.phase33_worker.signals.error.connect(self._on_phase33_error)
 
-            # Return to determinate mode after radiometric calibration
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(100)
+        # Submit worker to thread pool
+        QThreadPool.globalInstance().start(self.phase33_worker)
 
-            if pipeline_result:
-                created = pipeline_result.get("created_quadruplets", 0)
-                self._log(f"✓ Radiometric calibration complete - {created} quadruplets processed")
-                self._log("✓ Results saved to Synchro/aruco_calibration_results/")
-            else:
-                self._log("❌ Radiometric calibration failed or returned no results")
-        except Exception as e:
-            self._log(f"❌ Radiometric calibration failed: {e}")
-            import traceback
-            self._log(traceback.format_exc())
-            # Return to determinate mode on error
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(100)
+    def _on_phase33_stage(self, message: str) -> None:
+        """Update progress label when Phase 3.3 stage changes."""
+        self.progress_label.setText(message)
+        self._log(message)
 
-        self.timeshift_plot_label.setText("Image pairing completed.")
-        self.progress_label.setText("Image pairing completed.")
-        self.stages.set(2, Look.STAGE_DONE, f"{len(pairing_result.get('shoot_points', []))} pairs")
+    def _on_phase33_finished(self, pipeline_result: dict) -> None:
+        """Handle successful completion of Phase 3.3 pipeline."""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+
+        self._log(f"✓ Radiometric calibration complete")
+        self._log("✓ Results saved to Synchro/aruco_calibration_results/")
+
+        self.timeshift_plot_label.setText("Radiometric detection completed.")
+        self.progress_label.setText("Image pairing and radiometric detection completed.")
+        self.stages.set(2, Look.STAGE_DONE, f"completed")
+
         if self.auto_run:
             self._paired_ready()
         else:
             self.btn_continue.show()
+
+    def _on_phase33_error(self, error_msg: str) -> None:
+        """Handle error during Phase 3.3 pipeline execution."""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.progress_bar.setStyleSheet("QProgressBar { border: 1px solid #ccc; border-radius: 2px; background-color: #fff; }"
+                                        "QProgressBar::chunk { background-color: #ff4444; }")
+
+        self._log(f"❌ Radiometric calibration failed: {error_msg}")
+        self.timeshift_plot_label.setText("Radiometric detection failed.")
+        self.progress_label.setText(f"Error: {error_msg.split(chr(10))[0]}")
+        self.stages.set(2, Look.STAGE_FAILED, "see the message")
 
     def _on_image_pairing_error(self, message: str) -> None:
         """

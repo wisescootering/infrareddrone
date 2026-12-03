@@ -29,6 +29,18 @@ OVERLAP_X = 0.30    #
 OVERLAP_Y = 0.75    # Image Overlay for mapping   [0.50 ; 0.90]
 CNIRCVIS_0 = 0.046  # Distance between the lenses of two cameras (DJI Mavic Air 2 and SJCam M20) = 46 mm.
 
+# Phase 3.3: ArUco Checkerboard Radiometric Calibration Parameters
+# Reflectance values of the ArUco ID0 checkerboard squares (white and black)
+# Initial values based on laser-printed paper (white paper + black toner)
+# Will be updated with custom-painted calibration targets (titanium white PW6 + carbon black PBk7)
+ARUCO_WHITE_REFLECTANCE_VIS = 0.95  # Visible (R, G, B): white squares reflectance
+ARUCO_WHITE_REFLECTANCE_NIR = 0.92  # NIR (band 3): white squares reflectance
+ARUCO_BLACK_REFLECTANCE_VIS = 0.04  # Visible (R, G, B): black squares reflectance
+ARUCO_BLACK_REFLECTANCE_NIR = 0.06  # NIR (band 3): black squares reflectance
+# Target used for the radiometric lines (Phase 3.3), independent of the synchronisation target.
+ARUCO_RADIOMETRIC_MARKER_ID = 0               # ArUco ID of the calibration target (0 now; a different ID is planned)
+ARUCO_RADIOMETRIC_DICTIONARY = "DICT_4X4_50"   # its OpenCV dictionary
+
 
 # User Settings --------------------------------------------------------------------------------------
 NIR_FILTER_MAKER = 'OpticsConcept'  #
