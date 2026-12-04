@@ -72,28 +72,15 @@ import numpy as np
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 SOURCE_FOLDER = Path("ImgIRdrone") / "imgMultispectral"
-BALANCE_FOLDER_NEW = Path("ImgIRdrone") / "img_Radiometric_Multispectral"  # Phase 3.3+
-BALANCE_FOLDER_OLD = Path("ImgIRdrone") / "img_Bal_Multispectral"           # Legacy
+BALANCE_FOLDER = Path("ImgIRdrone") / "img_Bal_Multispectral"   # the balanced (visual) bands;
+# img_Radiometric_Multispectral is the folder of the linear corrections (radiometric_correction.py)
 SETTINGS_NAME = "spectral_balance.json"
 VERSION = 1
 
 
 def get_balance_folder(mission: Optional[Path] = None) -> Path:
-    """Get balance folder with backward compatibility.
-
-    Prefers new name (img_Radiometric_Multispectral) if it exists,
-    falls back to legacy name (img_Bal_Multispectral) for old projects.
-    """
-    if mission is not None:
-        new_path = mission / BALANCE_FOLDER_NEW
-        old_path = mission / BALANCE_FOLDER_OLD
-        if new_path.exists():
-            return new_path
-        if old_path.exists():
-            return old_path
-        # Default to new name for new projects
-        return new_path
-    return BALANCE_FOLDER_NEW
+    """Folder of the balanced bands, its settings and its records: ImgIRdrone/img_Bal_Multispectral."""
+    return Path(mission) / BALANCE_FOLDER if mission is not None else BALANCE_FOLDER
 
 BANDS = ("red", "green", "blue", "nir")            # IRD_XXXX_1..4.tif
 LAYERS = ("all", "rgb", "red", "green", "blue", "nir")     # what the user adjusts

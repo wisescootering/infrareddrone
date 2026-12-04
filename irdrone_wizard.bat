@@ -25,9 +25,14 @@ pushd "%ROOT%"
 set "APP_EXIT_CODE=%ERRORLEVEL%"
 popd
 
+
 if not "%APP_EXIT_CODE%"=="0" (
-    echo IRDrone exited with code %APP_EXIT_CODE%.
-    pause
+   echo IRDrone exited with code %APP_EXIT_CODE%.
+   pause
 )
+
+rem echo.
+rem echo IRDrone Python process exited with code %APP_EXIT_CODE%.
+rem pause
 
 exit /b %APP_EXIT_CODE%

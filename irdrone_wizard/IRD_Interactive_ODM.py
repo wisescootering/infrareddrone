@@ -25,6 +25,7 @@ from IRD_Interactive_diskspace import is_disk_full, raise_if_disk_full
 import best_mapping
 import mission_type
 import spectral_balance
+import radiometric_correction
 
 
 MANIFEST_NAME = "img_best_mappping.json"
@@ -879,20 +880,26 @@ def select_mapping_pairs(
 
 def selection_settings(mission_folder: Path) -> Dict[str, Any]:
     """Settings of the image selection the Step 6 window proposes:
-    {"dt_tolerance_s", "sample_every", "overlap" (None: one image every n)}.
+    {"radiometric", "dt_tolerance_s", "sample_every", "overlap" (None: one image every n)}.
 
     Those of the last run (selection_rules of img_best_mappping.json), else
     |dt| <= 0.5 s and one image in 3; the best mapping (on/off and overlap) of
     Steps 2 and 4 when it was chosen after the last run, or without one."""
     mission_folder = Path(mission_folder)
     choice = best_mapping.load_choice(mission_folder)
-    settings = {"dt_tolerance_s": 0.5, "sample_every": 3,
+    settings = {"radiometric": RADIOMETRIC_CORRECTED, "dt_tolerance_s": 0.5, "sample_every": 3,
                 "overlap": choice["overlap"] if choice["enabled"] else None}
     manifest_path = mission_folder / ODM_PROJECT_NAME / MANIFEST_NAME
     try:
         rules = _load_json(manifest_path).get("selection_rules")
     except (ODMMappingError, AttributeError):
         rules = None
+    try:
+        last = _load_json(manifest_path).get("radiometric_correction", {}).get("choice")
+    except (ODMMappingError, AttributeError):
+        last = None
+    if last in RADIOMETRIC_CHOICES:
+        settings["radiometric"] = last
     if not isinstance(rules, dict):
         return settings
     dt = rules.get("maximum_absolute_dt_seconds")
@@ -1554,6 +1561,13 @@ def _cleanup_odm_working_directories(mapping_folder: Path) -> List[str]:
     return removed
 
 
+# Radiometric correction of the bands the map uses (choice of the selection window)
+RADIOMETRIC_ORIGINAL = "original"      # imgMultispectral, as Step 4 wrote it
+RADIOMETRIC_CORRECTED = "corrected"    # img_Radiometric_Multispectral: linear corrections (exposure)
+RADIOMETRIC_BALANCED = "balanced"      # img_Bal_Multispectral: the spectral balance (visual)
+RADIOMETRIC_CHOICES = (RADIOMETRIC_ORIGINAL, RADIOMETRIC_CORRECTED, RADIOMETRIC_BALANCED)
+
+
 def run_odm(
     mission_folder: Path,
     log_callback: Optional[Callable[[str], None]] = None,
@@ -1563,11 +1577,14 @@ def run_odm(
     overlap: Optional[float] = None,
     use_gpu: bool = False,
     update_image: bool = False,
+    radiometric: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Prepare the selected dataset and run ODM through Docker.
 
     use_gpu: the GPU image with the NVIDIA GPU (the CPU image if Docker cannot use it);
-    update_image: download the newest image first."""
+    update_image: download the newest image first;
+    radiometric: the bands of the map, one of RADIOMETRIC_CHOICES (None: the balanced ones when a
+    balance is set, else the originals)."""
     mission_folder = Path(mission_folder).expanduser().resolve()
     mapping_folder = mission_folder / "mapping_MULTI"
     manifest_path = mapping_folder / MANIFEST_NAME
@@ -1581,7 +1598,7 @@ def run_odm(
         worker_log(f"The previous map is kept in {previous}; a new one is built in {mapping_folder}.")
     try:
         return _run_odm_in(mission_folder, mapping_folder, manifest_path, worker_log, stage,
-                           dt_tolerance_s, sample_every, overlap, use_gpu, update_image)
+                           dt_tolerance_s, sample_every, overlap, use_gpu, update_image, radiometric)
     except BaseException:
         if previous is not None:
             try:
@@ -1595,7 +1612,7 @@ def run_odm(
 
 def _run_odm_in(mission_folder, mapping_folder, manifest_path, worker_log, stage,
                 dt_tolerance_s, sample_every, overlap, use_gpu=False,
-                update_image=False) -> Dict[str, Any]:
+                update_image=False, radiometric=None) -> Dict[str, Any]:
     """run_odm in an empty mapping folder."""
     _check_mapping_outputs_available(mapping_folder)
 
@@ -1634,16 +1651,34 @@ def _run_odm_in(mission_folder, mapping_folder, manifest_path, worker_log, stage
         "recommended_orthophoto_resolution_cm_per_pixel"
     ]
 
-    if spectral_balance.is_active(mission_folder):
-        # The balanced bands (ImgIRdrone/img_Bal_Multispectral) replace the
-        # originals; those missing or out of date are written first.
+    # The bands of the map, chosen in the selection window: the originals, the linearly corrected ones or the
+    # balanced (visual) ones; those missing or out of date are written first. Without a choice (no window):
+    # the balanced bands when a balance is set, as before.
+    choice = radiometric or (RADIOMETRIC_BALANCED if spectral_balance.is_active(mission_folder)
+                             else RADIOMETRIC_ORIGINAL)
+    summary = None
+    if choice == RADIOMETRIC_CORRECTED:
+        stage("Radiometric correction")
+        summary = radiometric_correction.apply_to_manifest(mission_folder, manifest, log=worker_log)
+        worker_log(f"Radiometric correction ({', '.join(summary['steps'])}): the map uses the corrected bands of "
+                   f"{summary['images']} images ({summary['written']} written now, "
+                   f"{summary['up_to_date']} already up to date"
+                   + (f", {summary['not_corrected']} without usable EXIF data, left as they are"
+                      if summary["not_corrected"] else "") + ").")
+    elif choice == RADIOMETRIC_BALANCED:
         stage("Spectral balance")
         summary = spectral_balance.apply_to_manifest(mission_folder, manifest, log=worker_log)
         if summary is not None:
             manifest["spectral_balance"] = summary
-            _write_json_atomic(Path(manifest["manifest_path"]), manifest)
             worker_log(f"Spectral balance: the map uses the balanced bands of {summary['images']} images "
                        f"({summary['written']} written now, {summary['up_to_date']} already up to date).")
+        else:
+            worker_log("Spectral balance: none set, the map uses the original bands (ImgIRdrone/imgMultispectral).")
+            choice = RADIOMETRIC_ORIGINAL
+    else:
+        worker_log("Radiometric correction: none, the map uses the original bands (ImgIRdrone/imgMultispectral).")
+    manifest["radiometric_correction"] = dict(summary or {}, choice=choice)
+    _write_json_atomic(Path(manifest["manifest_path"]), manifest)
 
     stage("Preparing selected TIFF quartets")
     images_folder = prepare_odm_input(mission_folder, manifest, log=worker_log)

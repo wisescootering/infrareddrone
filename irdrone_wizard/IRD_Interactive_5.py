@@ -125,6 +125,7 @@ class ODMRunWorker(QRunnable):
         overlap: Optional[float] = None,
         use_gpu: bool = False,
         update_image: bool = False,
+        radiometric: Optional[str] = None,
     ):
         super().__init__()
         self.mission_folder = mission_folder
@@ -133,6 +134,7 @@ class ODMRunWorker(QRunnable):
         self.overlap = overlap
         self.use_gpu = use_gpu
         self.update_image = update_image
+        self.radiometric = radiometric
         self.signals = ODMRunSignals()
 
     def run(self) -> None:
@@ -145,6 +147,7 @@ class ODMRunWorker(QRunnable):
                 overlap=self.overlap,
                 use_gpu=self.use_gpu,
                 update_image=self.update_image,
+                radiometric=self.radiometric,
                 log_callback=self.signals.log.emit,
                 stage_callback=self.signals.stage.emit,
             )
@@ -268,6 +271,7 @@ class ODMSelectionDialog(QDialog):
         density_layout.addLayout(sample_row)
         density_layout.addWidget(self.all_radio)
         layout.addWidget(density_group)
+        layout.addWidget(self._build_radiometric_group(mission_folder, settings))
         layout.addWidget(self._build_engine_group(mission_folder))
 
         note = QLabel("OpenDroneMap runs in Docker: the map can take a long time and use several "
@@ -324,6 +328,70 @@ class ODMSelectionDialog(QDialog):
                 spin.valueChanged.connect(self._map_timer.start)
             self.selection_group.buttonToggled.connect(lambda *_: self._map_timer.start())
             self.update_map()
+
+    # ---- radiometric correction: the bands the map uses
+    def _build_radiometric_group(self, mission_folder, settings) -> QGroupBox:
+        """The bands of the map, one explicit choice: the originals, the linearly corrected ones (exposure)
+        or, when a spectral balance is set, the balanced ones. Hidden for a visible only mission."""
+        import radiometric_correction
+        group = QGroupBox("Radiometric correction")
+        group_layout = QVBoxLayout(group)
+        self.radio_original = QRadioButton("Original images (as written by Step 4, not corrected)")
+        self.radio_corrected = QRadioButton("Corrected images (exposure)")
+        self.radio_balanced = QRadioButton("Balanced images (spectral balance)")
+        self.radio_original.setToolTip(
+            "The map uses the bands of ImgIRdrone/imgMultispectral, exactly as Step 4 wrote them.")
+        self.radio_corrected.setToolTip(
+            "Linear corrections (for now the exposure of the EXIF data) are applied to the images of the selection, "
+            "written in ImgIRdrone/img_Radiometric_Multispectral, and the map uses them. Images already "
+            "corrected with the same sources are not written again.")
+        self.radio_balanced.setToolTip(
+            "The map uses the bands of the spectral balance (ImgIRdrone/img_Bal_Multispectral): gamma, "
+            "contrast, curves, colours set in the balance window of this step.")
+        self.radiometric_group = QButtonGroup(self)
+        self.radiometric_group.setExclusive(True)
+        for radio in (self.radio_original, self.radio_corrected, self.radio_balanced):
+            Help.attach_help(radio, "btn:step6_selection", radio.toolTip(), parent=self)
+            self.radiometric_group.addButton(radio)
+            group_layout.addWidget(radio)
+        self.radiometric_note = QLabel("")
+        self.radiometric_note.setWordWrap(True)
+        self.radiometric_note.setStyleSheet(MESSAGE_STYLE)
+        group_layout.addWidget(self.radiometric_note)
+        mission = Path(mission_folder) if mission_folder else None
+        balanced_available = bool(mission) and spectral_balance.is_active(mission)
+        self.radio_balanced.setVisible(balanced_available)
+        chosen = {ODM.RADIOMETRIC_ORIGINAL: self.radio_original, ODM.RADIOMETRIC_CORRECTED: self.radio_corrected,
+                  ODM.RADIOMETRIC_BALANCED: self.radio_balanced}.get(
+            settings.get("radiometric"), self.radio_corrected)
+        (chosen if chosen is not self.radio_balanced or balanced_available else self.radio_corrected).setChecked(True)
+        already = radiometric_correction.describe(mission) if mission else None
+        self.radiometric_note.setText(
+            "The corrected images of the selection are written in ImgIRdrone/img_Radiometric_Multispectral before "
+            "the map." + (f" Already there: {already}. Those up to date are not written again." if already else ""))
+        group.setVisible(not self.visible_only)
+        return group
+
+    def selected_radiometric(self) -> str:
+        """ODM.RADIOMETRIC_ORIGINAL, _CORRECTED or _BALANCED (the originals for a visible only mission)."""
+        if self.visible_only:
+            return ODM.RADIOMETRIC_ORIGINAL
+        if self.radio_balanced.isChecked() and not self.radio_balanced.isHidden():
+            return ODM.RADIOMETRIC_BALANCED
+        return ODM.RADIOMETRIC_CORRECTED if self.radio_corrected.isChecked() else ODM.RADIOMETRIC_ORIGINAL
+
+    def radiometric_description(self) -> str:
+        """The bands of the map in words (log)."""
+        return {ODM.RADIOMETRIC_ORIGINAL: "none, original bands (ImgIRdrone/imgMultispectral)",
+                ODM.RADIOMETRIC_CORRECTED: "linear corrections (exposure), bands of ImgIRdrone/img_Radiometric_Multispectral",
+                ODM.RADIOMETRIC_BALANCED: "spectral balance, bands of ImgIRdrone/img_Bal_Multispectral"}[
+            self.selected_radiometric()]
+
+    def radiometric_short(self) -> str:
+        """The bands of the map in two words (under the stage)."""
+        return {ODM.RADIOMETRIC_ORIGINAL: "original bands", ODM.RADIOMETRIC_CORRECTED: "exposure corrected",
+                ODM.RADIOMETRIC_BALANCED: "balanced bands"}[self.selected_radiometric()]
+
 
     # ---- OpenDroneMap: installed version, a newer one, the GPU
     def _build_engine_group(self, mission_folder) -> QGroupBox:
@@ -684,6 +752,7 @@ class DialogGeoRef(QDialog):
         self.odm_overlap: Optional[float] = None
         self.odm_use_gpu = False
         self.odm_update_image = False
+        self.odm_radiometric: Optional[str] = None
 
         # Connect the logger signal to the GUI log window.
         self.log_signal.connect(self._log)
@@ -941,8 +1010,8 @@ class DialogGeoRef(QDialog):
             return
         dialog.exec()
         active = spectral_balance.is_active(Path(self.folderMissionPath))
-        self._log("Spectral balance saved: the next map uses the balanced images." if active
-                  else "Spectral balance: none set, the map uses the original images.")
+        self._log("Spectral balance saved: choose \"Balanced images\" in the map window to use it." if active
+                  else "Spectral balance: none set.")
 
     def on_run_GeoRef(self) -> None:
         """
@@ -1027,9 +1096,13 @@ class DialogGeoRef(QDialog):
         self.odm_overlap = selection_dialog.selected_overlap()
         self.odm_use_gpu = selection_dialog.selected_use_gpu()
         self.odm_update_image = selection_dialog.selected_update_image()
+        self.odm_radiometric = selection_dialog.selected_radiometric()
         self._log(f"Image selection: {selection_dialog.description()}.")
+        if not selection_dialog.visible_only:
+            self._log(f"Radiometric correction: {selection_dialog.radiometric_description()}.")
         self._log(f"OpenDroneMap: {selection_dialog.engine_description()}.")
-        self.stages.set(0, Look.STAGE_DONE, selection_dialog.short_description())
+        self.stages.set(0, Look.STAGE_DONE, selection_dialog.short_description()
+                        + ("" if selection_dialog.visible_only else ", " + selection_dialog.radiometric_short()))
         self.stages.set(2, Look.STAGE_PENDING, "")
 
         self._start_ODM_worker(
@@ -1056,6 +1129,7 @@ class DialogGeoRef(QDialog):
             overlap=self.odm_overlap,
             use_gpu=self.odm_use_gpu,
             update_image=self.odm_update_image,
+            radiometric=self.odm_radiometric,
         )
         worker.signals.log.connect(self._log)
         worker.signals.stage.connect(self._on_ODM_stage)
