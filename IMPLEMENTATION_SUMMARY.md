@@ -142,7 +142,7 @@ python -m py_compile integration_test.py
    - Ajouter option dans fenêtre spectral_balance
    - Implémenter compensation EXIF
 
-7. **Phase 3.3** : Calibration ArUco
+7. **Phase 3.4** : Calibration ArUco
    - Utiliser mire ArUco ID0 pour calibration
 
 ### Long terme (3+ mois)

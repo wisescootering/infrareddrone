@@ -54,6 +54,6 @@ python irdrone/radiometry_diagnostic.py mission_path
 ### Next steps
 1. Test sur données réelles (Blassac 2022, Labout 2025)
 2. Phase 3.2 : Compensation EXIF (future)
-3. Phase 3.3 : Calibration ArUco (future)
+3. Phase 3.4 : Calibration ArUco (future)
 
 **Voir:** `CHANGES.txt` pour détails, `MODIFICATIONS_GAMMA_LINEARITY.md` pour plan complet

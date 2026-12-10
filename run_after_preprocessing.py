@@ -138,6 +138,84 @@ def filter_shoot_points_by_time_difference(
     return filtered_points
 
 
+def select_calibration_shoot_points(
+    shoot_points: list[dict],
+    min_points: int = 2,
+    max_points: int = 5,
+    initial_threshold_s: float = 0.5,
+    max_threshold_s: float = 6.0,
+) -> tuple:
+    """
+    Select synchronization shoot points for radiometric calibration.
+
+    First use the initial time threshold. If too few points are retained,
+    progressively extend the selection up to the maximum time threshold.
+    Keep the best points when their number exceeds the requested maximum.
+
+    A single available point is accepted.
+    """
+
+    candidates = []
+
+    for point in shoot_points:
+        nir_matches = point.get("NIR", [])
+        nir_data = next(
+            (
+                nir for nir in nir_matches
+                if isinstance(nir, dict) and nir.get("rank") == 1
+            ),
+            None,
+        )
+        if nir_data is None:
+            continue
+
+        try:
+            dt = float(nir_data["dt"])
+        except (KeyError, TypeError, ValueError) as error:
+            filename = point.get("VIS", {}).get("FileName", "<unknown>")
+            raise ValueError(
+                f"Invalid rank-1 time difference for {filename}."
+            ) from error
+
+        if not math.isfinite(dt):
+            raise ValueError("Non-finite rank-1 time difference.")
+
+        if abs(dt) < max_threshold_s:
+            candidates.append((point, abs(dt)))
+
+    # Best temporal matches first.
+    candidates.sort(key=lambda item: item[1])
+
+    # Start with the normal synchronization threshold.
+    selected = [
+        item for item in candidates
+        if item[1] < initial_threshold_s
+    ]
+
+    # If too few points are available, extend the selection.
+    if len(selected) < min_points:
+        selected = candidates[:min(min_points, len(candidates))]
+
+    # Limit the number of calibration points.
+    selected = selected[:max_points]
+
+    # Recover the selected points in their original flight order.
+    selected_ids = {id(item[0]) for item in selected}
+    selected_points = [
+        point for point in shoot_points
+        if id(point) in selected_ids
+    ]
+
+    if selected:
+        effective_threshold = max(item[1] for item in selected)
+    else:
+        effective_threshold = None
+
+    return selected_points, effective_threshold
+
+
+
+
 def filter_shoot_points_best_mapping(
     flight_points: list[dict],
     synchronized_points: list[dict],
@@ -486,9 +564,12 @@ def run_postprocessing(
     max_time_difference_s: float = 0.5,
     progress_callback=None,
     max_workers: int = None,
-    best_mapping_overlap: float = None,
+     best_mapping_overlap: float = None,
     image_numbers=None,
-):
+    output_folder: str = "ImgIRdrone",
+    analyze_angles: bool = True,
+    calibration_selection: bool = False,
+    ):
     """``max_workers``: alignment worker processes; ``None`` picks it from cores and RAM.
     ``image_numbers``: align only these VIS image numbers (the review aligns a point
     Step 4 left out); the shoot points already aligned stay in the inventory.
@@ -512,14 +593,41 @@ def run_postprocessing(
         ]
     selected_point_count = len(paired_points)
     flight_points = paired_points
-    paired_points = filter_shoot_points_by_time_difference(
-        paired_points, max_time_difference_s
-    )
-    print(
-        f"Temporal filter: retained {len(paired_points)} of {selected_point_count} "
-        f"shoot points (|VIS/NIR rank-1 time difference| < "
-        f"{max_time_difference_s:.1f} s)."
-    )
+
+    if calibration_selection:
+        paired_points, effective_threshold = (
+            select_calibration_shoot_points(
+                paired_points,
+                min_points=2,
+                max_points=5,
+                initial_threshold_s=0.5,
+                max_threshold_s=6.0,
+            )
+        )
+
+        threshold_text = (
+            f"{effective_threshold:.3f} s"
+            if effective_threshold is not None
+            else "none"
+        )
+
+        print(
+            f"Radiometric calibration selection: retained "
+            f"{len(paired_points)} of {selected_point_count} "
+            f"shoot points (effective |dt| threshold: "
+            f"{threshold_text})."
+        )
+
+    else:
+        paired_points = filter_shoot_points_by_time_difference(
+            paired_points, max_time_difference_s
+        )
+        print(
+            f"Temporal filter: retained {len(paired_points)} of "
+            f"{selected_point_count} shoot points (|VIS/NIR rank-1 "
+            f"time difference| < {max_time_difference_s:.1f} s)."
+        )
+
     if best_mapping_overlap:
         synchronized_count = len(paired_points)
         overlap = best_mapping.clamp_overlap(best_mapping_overlap)
@@ -596,11 +704,12 @@ def run_postprocessing(
 
     print(f"Generated {len(shoot_point_list)} ShootPoint objects.")
 
-    report_angle_analysis(
-        shoot_points["shoot_points"],
-        preprocessed_folder,
-        preprocessed_folder / "ImgIRdrone",
-    )
+    if analyze_angles:
+        report_angle_analysis(
+            shoot_points["shoot_points"],
+            preprocessed_folder,
+            preprocessed_folder / "ImgIRdrone",
+        )
 
     # Dynamically derive paths from paired_points
     matched_paths = [
@@ -634,7 +743,7 @@ def run_postprocessing(
         for point in paired_points
     ]
     # Define required variables
-    out_dir = preprocessed_folder / "ImgIRdrone"
+    out_dir = preprocessed_folder / output_folder
     traces = build_output_traces(include_nir, include_ndvi)
     skip = False
     # Call automatic_registration.process_raw_pairs
@@ -685,7 +794,14 @@ def run_postprocessing(
         max_workers=max_workers,
         # debug=True
     )
-    report_angle_analysis(shoot_points["shoot_points"], preprocessed_folder, out_dir)
+
+    if analyze_angles:
+        report_angle_analysis(
+            shoot_points["shoot_points"],
+            preprocessed_folder,
+            out_dir,
+        )
+
     write_available_shoot_points(
         shoot_points,
         multispectral_folder,
@@ -865,6 +981,18 @@ if __name__ == "__main__":
         help="Align only these VIS image numbers (others already aligned are kept).",
     )
     parser.add_argument(
+        "--output-folder",
+        dest="output_folder",
+        type=str,
+        default="ImgIRdrone",
+        help="Output folder relative to the mission folder.",
+    )
+    parser.add_argument(
+        "--calibration-selection",
+        action="store_true",
+        help="Select synchronization images for radiometric calibration.",
+    )
+    parser.add_argument(
         "--workers",
         dest="workers",
         type=int,
@@ -948,4 +1076,7 @@ if __name__ == "__main__":
         max_workers=worker_count_setting,
         best_mapping_overlap=args.best_mapping_overlap or None,
         image_numbers=args.image_numbers,
+        output_folder=args.output_folder,
+        calibration_selection=args.calibration_selection,
     )
+

@@ -1,8 +1,8 @@
-# Phase 3.3 DNG Loading Diagnostic
+# Phase 3.4 DNG Loading Diagnostic
 
 ## Problem
 
-Phase 3.3 reports success but TIF quadruplets are empty, NIR band is black.
+Phase 3.4 reports success but TIF quadruplets are empty, NIR band is black.
 The root cause: DNG files from SJCam M20 cannot be loaded correctly by rawpy or cv2.
 
 ## Solution
@@ -130,4 +130,4 @@ This will let me fix the problem precisely.
 
 ---
 
-**Created by Phase 3.3 debugging** - Commit 1b2db03
+**Created by Phase 3.4 debugging** - Commit 1b2db03

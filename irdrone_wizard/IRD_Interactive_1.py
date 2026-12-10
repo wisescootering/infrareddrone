@@ -84,6 +84,7 @@ class Window_create_file_structure(QDialog):
             │             └──  time_line.json   (for NIR images only)
             │       └── shoot_points.json
             ├── Synchro/
+            ├── Radiometric_Calibration/
             ├── ImgIRdrone/
             ├── mapping_MULTI/
             └── cameras/
@@ -242,6 +243,7 @@ class Window_create_file_structure(QDialog):
             self.AnalyticFolder: str = self.pref.AnalyticFolder  # technical folder containing information on the mission
             self.ImgIRdroneFolder: str = self.pref.ImgIRdroneFolder  # folder of images processed by IRDrone
             self.SynchroFolder: str = self.pref.SynchroFolder  # folder for images from the camera synchronization phase
+            self.RadiometricFolder: str = self.pref.RadiometricFolder  # folder for images from the camera radiometric calibration phase
             self.MappingFolder: str = self.pref.MappingFolder  # folder for image assembly with Open Drone Map
             self.CameraFolder: str = self.pref.CameraFolder  # Used by ODM
             self.missionFolder: str = self.pref.directory
@@ -1123,6 +1125,7 @@ class Window_create_file_structure(QDialog):
             self.AnalyticFolder,
             self.ImgIRdroneFolder,
             self.SynchroFolder,
+            self.RadiometricFolder,
             self.MappingFolder,
             self.CameraFolder,
             self.AerialPhotoFolder_VIS,
@@ -1131,9 +1134,14 @@ class Window_create_file_structure(QDialog):
 
         try:
             # Create base directory + subfolders
-            for sf in subfolders:
-                (base_dir / sf).mkdir(parents=True, exist_ok=True)
+            #for sf in subfolders:
+            #    (base_dir / sf).mkdir(parents=True, exist_ok=True)
 
+            for sf in subfolders:
+                folder_path = base_dir / sf
+                folder_path.mkdir(parents=True, exist_ok=True)
+                print(f"CREATED: {folder_path} - Exists: {folder_path.exists()}")
+            
             # Optional: change folder icons
             try:
                 change_icon = True
@@ -1145,6 +1153,7 @@ class Window_create_file_structure(QDialog):
                     Uti.change_icon(base_dir / self.AnalyticFolder, icon_dir / "FlyAnalytic.ico")
                     Uti.change_icon(base_dir / self.ImgIRdroneFolder, icon_dir / "ImgIRdrone.ico")
                     Uti.change_icon(base_dir / self.SynchroFolder, icon_dir / "synchro.ico")
+                    Uti.change_icon(base_dir / self.RadiometricFolder, icon_dir / "radiometric.ico")
                     Uti.change_icon(base_dir / self.MappingFolder, icon_dir / "mapping_MULTI.ico")
                     Uti.change_icon(base_dir / self.CameraFolder, icon_dir / "camera.ico")
 
@@ -1733,6 +1742,7 @@ class Window_create_file_structure(QDialog):
                 "FlightAnalytics folder": self.AnalyticFolder,
                 "ImgIRdrone folder": self.ImgIRdroneFolder,
                 "Synchro folder": self.SynchroFolder,
+                "Radiometric folder": self.RadiometricFolder,
                 "ODM folder": self.MappingFolder,
                 "cameras folder": self.CameraFolder
             }
@@ -2019,6 +2029,7 @@ class Window_Load_TakeOff_Image(QDialog):
                 "FlightAnalytics folder": "FlightAnalytics",
                 "ImgIRdrone folder": "ImgIRdrone",
                 "Synchro folder": "Synchro",
+                "Radiometric folder": "Radiometric",
                 "ODM folder": "mapping_MULTI",
                 "cameras folder": "cameras"
             }

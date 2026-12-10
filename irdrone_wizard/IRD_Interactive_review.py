@@ -822,10 +822,15 @@ class ReviewStrip(QWidget):
 class ReviewDialog(QDialog):
     """Review of the aligned images. Writes the flags at once (shoot_points.json)."""
 
-    def __init__(self, mission: Path, parent=None):
+    def __init__(
+        self,
+        mission: Path,
+        parent=None,
+        output_folder: str = "ImgIRdrone",
+    ):
         super().__init__(parent)
         self.mission = Path(mission)
-        self.review = R.load_review(self.mission)   # FileNotFoundError: Step 4 not run
+        self.review = R.load_review(self.mission, output_folder=output_folder)   # FileNotFoundError: Step 4 not run
         # visible only mission: developed images, nothing aligned, nothing to realign
         self.visible_only = mission_type.is_visible(self.mission)
         self.modes = VISIBLE_MODES if self.visible_only else MODES
@@ -860,7 +865,11 @@ class ReviewDialog(QDialog):
         self.redo_runner.point_done.connect(self._on_redo_done)
         self.redo_runner.all_done.connect(self._on_redo_all_done)
         # shoot points Step 4 left out (grey on the map), aligned on request
-        self.point_aligner = Step4.AlignPointsRunner(self.mission, self)
+        self.point_aligner = Step4.AlignPointsRunner(
+            self.mission,
+            self,
+            output_folder=output_folder,
+        )
         self.point_aligner.output.connect(lambda text: print(text))
         self.point_aligner.point_done.connect(lambda *_: self._on_align_progress())
         self.point_aligner.run_done.connect(self._on_points_aligned)

@@ -114,7 +114,7 @@ Court terme (1-2 semaines):
 
 Moyen terme (1 mois):
   4. Phase 3.2 : Compensation exposition EXIF
-  5. Phase 3.3 : Calibration ArUco avec mire ID0
+  5. Phase 3.4 : Calibration ArUco avec mire ID0
 
 Long terme (3+ mois):
   6. Phase 3.4 : Support mire multispectrale (4-carrés blanc/gris)

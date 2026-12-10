@@ -1,5 +1,5 @@
 """
-CORRECT Phase 3.3 ArUco Detection Implementation
+CORRECT Phase 3.4 ArUco Detection Implementation
 
 Based on IRD_Interactive_ArUco.py proven working code.
 Key differences from failed implementation:
@@ -98,7 +98,7 @@ def detect_aruco_correct(image_cv):
 
 def detect_aruco_id0_correct(mission_path: Path):
     """
-    Correct Phase 3.3 ArUco detection using proven approach.
+    Correct Phase 3.4 ArUco detection using proven approach.
 
     Returns dict mapping image name -> detection results
     """

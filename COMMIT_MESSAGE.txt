@@ -56,7 +56,7 @@ Prochaines étapes
 2. Valider ratio -1 EV = 2.0× avec test_linear_validation.py
 3. Workflow complet (Étape 1→6) sur vol test
 4. Phase 3.2 : Compensation exposition EXIF (future)
-5. Phase 3.3 : Calibration ArUco (future)
+5. Phase 3.4 : Calibration ArUco (future)
 
 Références
 ----------

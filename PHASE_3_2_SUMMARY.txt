@@ -116,7 +116,7 @@ Next: Tester via interface Qt sur Blassac 2022
   PROCHAINES PHASES (FUTUR)
 ================================================================================
 
-Phase 3.3: ArUco Calibration
+Phase 3.4: ArUco Calibration
   - Utiliser mire ArUco ID0 (blanc/noir) pour calibration
   - Calcul K_b (sensibilité capteur) et E_b (éclairement)
   - Réflectances absolues par bande
@@ -129,19 +129,19 @@ Phase 3.4: Absolute Radiometry
 UI Evolution:
   ☐ Manual Adjustment
   ✅ EXIF Compensation (Phase 3.2 - ACTUEL)
-  ☐ ArUco Calibration (Phase 3.3 - LOCKED)
-  ☐ Absolute Radiometry (Phase 3.4 - LOCKED)
+  ☐ ArUco Calibration (Phase 3.4 - LOCKED)
+  ☐ Absolute Radiometry (Phase 3.5 - LOCKED)
 
 ================================================================================
   INTEGRATION AVEC ARUCO
 ================================================================================
 
 Remarque importante: Les mires ArUco sont visibles UNIQUEMENT pendant
-la phase de synchro (Étape 3). Pour les utiliser en Phase 3.3, il faudra:
+la phase de synchro (Étape 3). Pour les utiliser en Phase 3.4, il faudra:
 
 1. Développer mires ArUco en TIF linéaire (utiliser DJI_neutral_linear.pp3)
 2. Stocker les réflectances calibrées (blanc/noir)
-3. Réutiliser pour Phase 3.3 calibration
+3. Réutiliser pour Phase 3.4 calibration
 
 A planifier après validation Phase 3.2.
 

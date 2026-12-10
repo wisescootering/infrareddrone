@@ -129,12 +129,13 @@ class ReviewPoint:
 class Review:
     mission: Path
     points: List[ReviewPoint] = field(default_factory=list)
-    recovered: List[str] = field(default_factory=list)   # interrupted redos undone at load
-    _index: Optional[tuple] = field(default=None, repr=False, compare=False)   # see by_number
+    recovered: List[str] = field(default_factory=list)
+    _index: Optional[tuple] = field(default=None, repr=False, compare=False)
+    output_folder: str = OUTPUT_FOLDER
 
     @property
     def output(self) -> Path:
-        return self.mission / OUTPUT_FOLDER
+        return self.mission / self.output_folder
 
     def counts(self) -> Dict[str, int]:
         out: Dict[str, int] = {}
@@ -216,25 +217,38 @@ def _motion_summary(path: Path) -> Optional[dict]:
     return out or None
 
 
-def load_review(mission: Path) -> Review:
+def load_review(
+    mission: Path,
+    output_folder: str = OUTPUT_FOLDER,
+) -> Review:
     """Shoot points aligned by Step 4, with their images and saved review state.
 
     Raises FileNotFoundError when Step 4 has not written its inventory yet."""
     mission = Path(mission)
-    output = mission / OUTPUT_FOLDER
+    output = mission / output_folder
     recovered = _recover_interrupted_redos(output)
     inventory = _read_json(output / INVENTORY)
     if not isinstance(inventory, dict) or not isinstance(inventory.get("shoot_points"), list):
         raise FileNotFoundError(f"No aligned images yet (run Step 4): {output / INVENTORY}")
-    points = _inventory_points(mission, inventory)
-    return Review(mission=mission, points=points, recovered=recovered)
+    points = _inventory_points(mission, inventory, output_folder=output_folder)
+    return Review(
+        mission=mission,
+        points=points,
+        recovered=recovered,
+        output_folder=output_folder,
+    )
 
 
-def _inventory_points(mission: Path, inventory: dict, numbers=None) -> List[ReviewPoint]:
+def _inventory_points(
+        mission: Path,
+        inventory: dict,
+        numbers=None,
+        output_folder: str = OUTPUT_FOLDER,
+        ) -> List[ReviewPoint]:
     """Review points of the Step 4 inventory (only ``numbers`` if given), sorted."""
-    output = mission / OUTPUT_FOLDER
+    output = mission / output_folder
     pairs = _pairs_by_name(mission)
-    state = load_state(mission)
+    state = load_state(mission, output_folder)
     scores = state.get("scores", {})
     checked = set(state.get("checked", []))
     realigned = set(state.get("realigned", []))
@@ -283,14 +297,20 @@ def _inventory_points(mission: Path, inventory: dict, numbers=None) -> List[Revi
     return points
 
 
-def statuses(mission: Path) -> Optional[Dict[int, str]]:
+def statuses(
+    mission: Path,
+    output_folder: str = OUTPUT_FOLDER,
+) -> Optional[Dict[int, str]]:
     """{number: status} of the shoot points as the review shows them (with the
     scores it measured), nothing changed on disk; None before Step 4."""
     mission = Path(mission)
-    inventory = _read_json(mission / OUTPUT_FOLDER / INVENTORY)
+    inventory = _read_json(mission / output_folder / INVENTORY)
     if not isinstance(inventory, dict) or not isinstance(inventory.get("shoot_points"), list):
         return None
-    return {p.number: p.status for p in _inventory_points(mission, inventory)}
+    return {
+        p.number: p.status
+        for p in _inventory_points(mission, inventory, output_folder=output_folder)
+    }
 
 
 def add_points(review: Review, numbers: Iterable[int]) -> List[ReviewPoint]:
@@ -300,7 +320,12 @@ def add_points(review: Review, numbers: Iterable[int]) -> List[ReviewPoint]:
     inventory = _read_json(review.output / INVENTORY)
     if not numbers or not isinstance(inventory, dict) or not isinstance(inventory.get("shoot_points"), list):
         return []
-    added = _inventory_points(review.mission, inventory, numbers)
+    added = _inventory_points(
+        review.mission,
+        inventory,
+        numbers,
+        output_folder=review.output_folder,
+    )
     review.points = sorted(review.points + added, key=lambda q: q.number)
     if added:     # asked for by the user: Step 6 maps them whatever its own selection
         done = {p.number for p in added}
@@ -353,8 +378,8 @@ def _recover_interrupted_redos(output: Path) -> List[str]:
 # ---------------------------------------------------------------------------
 #  Saved state
 # ---------------------------------------------------------------------------
-def load_state(mission: Path) -> dict:
-    data = _read_json(Path(mission) / OUTPUT_FOLDER / REVIEW_FILE)
+def load_state(mission: Path, output_folder: str = OUTPUT_FOLDER) -> dict:
+    data = _read_json(Path(mission) / output_folder / REVIEW_FILE)
     if not isinstance(data, dict) or data.get("version") != REVIEW_VERSION:
         return {"version": REVIEW_VERSION, "scores": {}, "checked": []}
     data.setdefault("scores", {})

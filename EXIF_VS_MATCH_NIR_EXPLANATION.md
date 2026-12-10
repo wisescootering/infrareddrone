@@ -93,7 +93,7 @@ Vérification:
   - Comparer avec EXIF-only : devrait être similaire mais sans Match NIR subtile
 
 ================================================================================
-  POUR LA PHASE 3.3 (ARUCO CALIBRATION)
+  POUR LA PHASE 3.4 (ARUCO CALIBRATION)
 ================================================================================
 
 Avec données linéaires + EXIF compensation :
@@ -106,7 +106,7 @@ Avec juste Match NIR:
   - Empirique, pas de réflectance physique
   - Calibration ArUco moins robuste
 
-=> EXIF Compensation est FONDAMENTAL pour Phase 3.3
+=> EXIF Compensation est FONDAMENTAL pour Phase 3.4
 
 ================================================================================
   DEBUG: SI EXIF SEMBLE NE RIEN FAIRE

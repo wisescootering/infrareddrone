@@ -67,6 +67,7 @@ class Prefrence_Screen:
         self.AnalyticFolder: str = "FlightAnalytics"  # technical folder containing information on the mission
         self.ImgIRdroneFolder: str = "ImgIRdrone"  # folder of images processed by IRDrone
         self.SynchroFolder: str = "Synchro"  # folder for images from the camera synchronization phase
+        self.RadiometricFolder: str = "Radiometric_Calibration"  # folder for images from the camera radiometric calibration phase
         self.MappingFolder: str = "mapping_MULTI"  # folder for image assembly with Open Drone Map
         self.CameraFolder: str = "cameras"  # here the “s” of cameras is obligatory. Used by ODM
         self.background_color = "white"

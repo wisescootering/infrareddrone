@@ -35,12 +35,14 @@ GEO_PARAMETER_KEYS = {   # same as IRD_Interactive_1.GEO_PARAMETER_KEYS
     "pays": "Country",
 }
 MISSION_FOLDERS = ("AerialPhotography", "FlightAnalytics", "ImgIRdrone", "Synchro", "mapping_MULTI",
-                   "cameras", "AerialPhotography/VIS", "AerialPhotography/NIR")
+                   "cameras", "Radiometric_Calibration",
+                   "AerialPhotography/VIS", "AerialPhotography/NIR")
 # A visible only mission has no infrared images and no synchronisation
-VISIBLE_SKIPPED_FOLDERS = ("Synchro", "AerialPhotography/NIR")
+VISIBLE_SKIPPED_FOLDERS = ("Synchro", "AerialPhotography/NIR", "Radiometric_Calibration")
 FOLDER_ICONS = {"": "IRdrone_appli.ico", "AerialPhotography": "AerialPhoto.ico",
                 "FlightAnalytics": "FlyAnalytic.ico", "ImgIRdrone": "ImgIRdrone.ico",
-                "Synchro": "synchro.ico", "mapping_MULTI": "mapping_MULTI.ico", "cameras": "camera.ico"}
+                "Synchro": "synchro.ico", "Radiometric_Calibration": "radiometric.ico", 
+                "mapping_MULTI": "mapping_MULTI.ico", "cameras": "camera.ico"}
 
 # Values of the form, as in the classic Step 1 form
 DEFAULT_FORM = {

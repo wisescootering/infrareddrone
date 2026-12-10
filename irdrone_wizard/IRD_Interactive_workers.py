@@ -1720,33 +1720,33 @@ class Alti_GPS(QtCore.QObject):
 
 
 # =======================================================================================
-#     Phase 3.3 Radiometric Calibration Worker
+#     Phase 3.4 Radiometric Calibration Worker
 # =======================================================================================
 
-class Phase33WorkerSignals(QObject):
-    """Signals emitted by the Phase 3.3 radiometric calibration worker."""
+class Phase34WorkerSignals(QObject):
+    """Signals emitted by the Phase 3.4 radiometric calibration worker."""
 
     stage = pyqtSignal(str)       # Current processing stage message
     finished = pyqtSignal(dict)   # Pipeline result dict
     error = pyqtSignal(str)       # Error message
 
 
-class Phase33Worker(QRunnable):
+class Phase34Worker(QRunnable):
     """
-    Worker to run Phase 3.3 ArUco radiometric calibration pipeline in a separate thread.
+    Worker to run Phase 3.4 ArUco radiometric calibration pipeline in a separate thread.
 
-    Executes run_phase_3_3_pipeline asynchronously and emits signals for progress updates.
+    Executes run_phase_3_4_pipeline asynchronously and emits signals for progress updates.
     """
 
     def __init__(self, mission_path: Path):
         super().__init__()
         self.mission_path = Path(mission_path)
-        self.signals = Phase33WorkerSignals()
+        self.signals = Phase34WorkerSignals()
 
     def run(self):
-        """Execute Phase 3.3 pipeline in a separate thread."""
+        """Execute Phase 3.4 pipeline in a separate thread."""
         try:
-            from aruco_calibration import run_phase_3_3_pipeline
+            from aruco_calibration import run_phase_3_4_pipeline
 
             def progress_callback(message: str, percent=None):
                 """Callback to display radiometric calibration progress."""
@@ -1754,7 +1754,7 @@ class Phase33Worker(QRunnable):
                     self.signals.stage.emit(message.strip())
 
             # Execute the pipeline
-            pipeline_result = run_phase_3_3_pipeline(self.mission_path, progress_callback)
+            pipeline_result = run_phase_3_4_pipeline(self.mission_path, progress_callback)
 
             # Emit the result
             if pipeline_result:
@@ -1764,6 +1764,6 @@ class Phase33Worker(QRunnable):
 
         except Exception as e:
             import traceback
-            error_msg = f"Phase 3.3 pipeline error: {str(e)}\n{traceback.format_exc()}"
+            error_msg = f"Phase 3.4 pipeline error: {str(e)}\n{traceback.format_exc()}"
             self.signals.error.emit(error_msg)
 

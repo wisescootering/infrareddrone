@@ -674,12 +674,16 @@ class RedoRunner(QObject):
             self.all_done.emit()
 
 
-def align_points_arguments(mission_folder: Path, numbers) -> list:
+def align_points_arguments(
+    mission_folder: Path,
+    numbers,
+    output_folder: str = "ImgIRdrone",
+) -> list:
     """Step 4 command aligning only the shoot points ``numbers`` (left out of the
     first run): the outputs of the first run (local / global, NIR, NDVI) are
     read from ImgIRdrone, the time filter is the widest of Step 4 (the user
     asked for these points), no best mapping."""
-    output = Path(mission_folder) / "ImgIRdrone"
+    output = Path(mission_folder) / output_folder
     modes = [mode for mode in ("local", "global") if next(output.glob(f"VIR_*_{mode}.jpg"), None)]
     arguments = [
         str(PROCESSING_SCRIPT), "-i", str(mission_folder),
@@ -708,9 +712,15 @@ class AlignPointsRunner(QObject):
     point_done = pyqtSignal(int)          # its alignment ended (written at the end of the run)
     run_done = pyqtSignal(object, str)    # set of numbers, error
 
-    def __init__(self, mission_folder: Path, parent=None):
+    def __init__(
+        self,
+        mission_folder: Path,
+        parent=None,
+        output_folder: str = "ImgIRdrone",
+    ):
         super().__init__(parent)
         self.mission_folder = Path(mission_folder)
+        self.output_folder = output_folder
         self.process = None
         self.running = set()      # numbers of the process running
         self.done = set()         # of these, the ones whose alignment ended
@@ -752,7 +762,11 @@ class AlignPointsRunner(QObject):
         process.finished.connect(self._on_finished)
         process.errorOccurred.connect(self._on_error)
         self.process = process
-        arguments = align_points_arguments(self.mission_folder, self.running)
+        arguments = align_points_arguments(
+            self.mission_folder,
+            self.running,
+            output_folder=self.output_folder,
+        )
         self.output.emit(f"\nAlign {len(self.running)} point(s): {sys.executable} {' '.join(arguments)}")
         process.start(sys.executable, arguments)
 
@@ -807,7 +821,13 @@ class DialogImageProcessing(QDialog):
 
     continue_requested = pyqtSignal()     # "Continue with the review": the main window opens Step 5
 
-    def __init__(self, mission_parameters: dict, parent=None, auto_run: bool = False):
+    def __init__(
+        self,
+        mission_parameters: dict,
+        parent=None,
+        auto_run: bool = False,
+        processing_context: str = "survey",
+    ):  
         super().__init__(parent)
         self.auto_run = auto_run
 
@@ -821,6 +841,23 @@ class DialogImageProcessing(QDialog):
         self.mission_folder = Path(mission_folder).expanduser().resolve()
         if not self.mission_folder.is_dir():
             raise FileNotFoundError(f"Mission folder does not exist: {self.mission_folder}")
+        # Processing context: survey or radiometric calibration
+        self.processing_context = processing_context.strip().lower()
+        if self.processing_context not in ("survey", "calibration"):
+            raise ValueError(
+                f"Invalid processing context: {self.processing_context}"
+            )
+
+        self.output_folder = self.mission_folder / (
+            "Radiometric_Calibration"
+            if self.processing_context == "calibration"
+            else "ImgIRdrone"
+        )
+
+
+
+
+
         # visible only mission: develop the visible images (no infrared, no alignment)
         self.visible_only = mission_type.is_visible(self.mission_folder)
         self.step_name = VISIBLE_STEP_NAME if self.visible_only else STEP_NAME
@@ -1544,7 +1581,8 @@ class DialogImageProcessing(QDialog):
             else:
                 self.status_label.setText("Processing completed successfully.")
             self.log_text.append("\nProcessing completed successfully.")
-            mark_step_done(self.mission_folder, 4)
+            if self.processing_context == "survey":
+                mark_step_done(self.mission_folder, 4)
             self.continue_button.setVisible(True)
             self.continue_button.setDefault(True)
             self.continue_button.setFocus()

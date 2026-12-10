@@ -4,7 +4,8 @@
 #   compute time_shift alignment
 #   20/10/2026   V003
 # ---------------------------------------------------------------------------------
-
+import os
+import sys
 import json
 from pathlib import Path
 import numpy as np
@@ -51,7 +52,10 @@ from PyQt6.QtCore import (
     pyqtSignal,
     QThreadPool,
     QTimer,
+    QProcessEnvironment,
 )
+
+
 from PyQt6.QtWidgets import (
     QMessageBox,
     QFrame,
@@ -88,11 +92,13 @@ import IRD_Interactive_ArUco as Aru
 from IRD_Interactive_workers import ArucoWorker
 from IRD_Interactive_workers import TimeShiftWorker
 from IRD_Interactive_workers import ImagePairingWorker
-from IRD_Interactive_workers import Phase33Worker
+from IRD_Interactive_workers import Phase34Worker
 import flight_timeline as FT
 import config
 import IRD_Interactive_look as Look
 import IRD_Interactive_problem as Problem
+from IRD_Interactive_calibration_alignment import CalibrationAlignmentRunner
+from config import SJCONVERTERPATH
 
 STEP_NAME = "Camera synchronisation"
 
@@ -114,7 +120,6 @@ def timeline_origins(folderMissionPath) -> Optional[tuple]:
             return None
     return tuple(origins)
 
-
 def time_shift_from_clock_offset(clock_offset: float, origins: tuple) -> float:
     """Shift of the NIR time line (seconds added to the NIR relative times, as
     computed from the ArUco target) for an infrared camera clock that is
@@ -123,12 +128,10 @@ def time_shift_from_clock_offset(clock_offset: float, origins: tuple) -> float:
     vis_origin, nir_origin = origins
     return (nir_origin - vis_origin) - clock_offset
 
-
 def clock_offset_from_time_shift(time_shift: float, origins: tuple) -> float:
     """Inverse of time_shift_from_clock_offset."""
     vis_origin, nir_origin = origins
     return (nir_origin - vis_origin) - time_shift
-
 
 class DialogSynchroAruco(QDialog):
     """
@@ -138,6 +141,7 @@ class DialogSynchroAruco(QDialog):
       - 3.1 ArUco detection and angle extraction
       - 3.2 Time shift estimation between VIS and NIR timelines
       - 3.3 Pairing VIS and NIR images
+      - 3.4 Radiometric calibrartion
     """
 
     data_signal_to_main = pyqtSignal(bool)
@@ -207,6 +211,9 @@ class DialogSynchroAruco(QDialog):
         self.image_pairing_worker = None
         self.image_pairing_done = False
         self.time_shift = 0.0
+        # Radiometric calibration alignment process
+        self.calibration_runner = None
+        self.calibration_image_numbers = []
         self.computed_time_shift = 0.0
         self.time_line_VIS = []
         self.angles_VIS = []
@@ -391,6 +398,27 @@ class DialogSynchroAruco(QDialog):
             self._log(f"Unable to load image: {IMAGE_ARUCO_VIS_PATH}")
 
         main_layout.addWidget(self.sync_banner)
+        # Radiometric calibration warning (temporary simulation mode)
+        self.radiometric_warning = QLabel(
+            "⚠  ATTENTION : Calibration radiométrique simulée — "
+            "résultats provisoires, ne pas utiliser pour une calibration réelle."
+        )
+        self.radiometric_warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.radiometric_warning.setWordWrap(True)
+        self.radiometric_warning.setStyleSheet(
+            "QLabel {"
+            " background-color: #FFF4E0;"
+            " color: #8A4B08;"
+            " border: 1px solid #F0D29A;"
+            " border-radius: 6px;"
+            " padding: 8px;"
+            " font-weight: bold;"
+            "}"
+        )
+        self.radiometric_warning.hide()
+        main_layout.addWidget(self.radiometric_warning)
+
+
         main_layout.addWidget(self.timeshift_plot_label, 1)
 
         # Close button at the bottom
@@ -974,7 +1002,7 @@ class DialogSynchroAruco(QDialog):
         self.on_image_pairing()
 
     # ------------------------------------------------------------------
-    # Image pairing
+    # Image pairing 
     # ------------------------------------------------------------------
 
     def on_image_pairing(self) -> None:
@@ -1012,6 +1040,8 @@ class DialogSynchroAruco(QDialog):
         self.image_pairing_worker.signals.finished.connect(
             self._on_image_pairing_finished
         )
+        self.timeshift_plot_label.setText("Image pairing completed.")
+        
         self.image_pairing_worker.signals.error.connect(
             self._on_image_pairing_error
         )
@@ -1019,8 +1049,35 @@ class DialogSynchroAruco(QDialog):
         # Start the worker in the global Qt thread pool
         QThreadPool.globalInstance().start(self.image_pairing_worker)
 
+    def _on_calibration_alignment_finished(self, exit_code, error):
+        if error or exit_code != 0:
+            self._log(f"Calibration alignment error: {error or exit_code}")
+            return
+
+        self._log(
+            f"Calibration alignment completed (exit code {exit_code})."
+        )
+
+        # Phase 3.4: Run complete ArUco calibration pipeline in a worker
+        self.timeshift_plot_label.setText("Radiometric detection in progress...")
+        self.progress_label.setText("Radiometric detection: Extracting ArUco references...")
+
+        # Indeterminate progress bar (spinner animation)
+        self.progress_bar.setRange(0, 0)
+
+        # Create and start the Phase 3.4 worker
+        self.phase34_worker = Phase34Worker(Path(self.folderMissionPath))
+
+        # Connect worker signals
+        self.phase34_worker.signals.stage.connect(self._on_phase34_stage)
+        self.phase34_worker.signals.finished.connect(self._on_phase34_finished)
+        self.phase34_worker.signals.error.connect(self._on_phase34_error)
+
+        # Submit worker to thread pool
+        QThreadPool.globalInstance().start(self.phase34_worker)
+
     def _on_image_pairing_finished(self, pairing_result: dict) -> None:
-        """
+        """        
         Handle successful completion of VIS/NIR image pairing.
 
         Log the number of pairs reported by the worker, update the
@@ -1045,31 +1102,132 @@ class DialogSynchroAruco(QDialog):
         except Exception as e:
             self._log(f"Infrared survey window not updated: {e}")
 
-        # Phase 3.3: Run complete ArUco calibration pipeline in a worker
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_label.setText("Alignment for radiometric calibration started...")
+        self.radiometric_warning.show()  # Show the radiometric calibration warning. Message provisoire.
+        
+        try:
+            self._start_calibration_alignment()
+        except Exception as e:
+            self._log(f"Radiometric calibration alignment error: {e}")
+
+
+        """
+        # Phase 3.4: Run complete ArUco calibration pipeline in a worker
         self.timeshift_plot_label.setText("Radiometric detection in progress...")
         self.progress_label.setText("Radiometric detection: Extracting ArUco references...")
 
         # Indeterminate progress bar (spinner animation)
         self.progress_bar.setRange(0, 0)  # Spinner mode
 
-        # Create and start the Phase 3.3 worker
-        self.phase33_worker = Phase33Worker(Path(self.folderMissionPath))
+        # Create and start the Phase 3.4 worker
+        self.phase34_worker = Phase34Worker(Path(self.folderMissionPath))
 
         # Connect worker signals
-        self.phase33_worker.signals.stage.connect(self._on_phase33_stage)
-        self.phase33_worker.signals.finished.connect(self._on_phase33_finished)
-        self.phase33_worker.signals.error.connect(self._on_phase33_error)
+        self.phase34_worker.signals.stage.connect(self._on_phase34_stage)
+        self.phase34_worker.signals.finished.connect(self._on_phase34_finished)
+        self.phase34_worker.signals.error.connect(self._on_phase34_error)
 
         # Submit worker to thread pool
-        QThreadPool.globalInstance().start(self.phase33_worker)
+        QThreadPool.globalInstance().start(self.phase34_worker)
+        """
 
-    def _on_phase33_stage(self, message: str) -> None:
-        """Update progress label when Phase 3.3 stage changes."""
+    # ------------------------------------------------------------------
+    # Image radiometric calibration
+    # ------------------------------------------------------------------
+    
+    def _get_radiometric_image_numbers(self):
+        """Return VIS image numbers selected for radiometric calibration."""
+        from aruco_calibration import identify_synchro_images
+
+        synchro_pairs = identify_synchro_images(Path(self.folderMissionPath))
+
+        if not synchro_pairs:
+            raise RuntimeError("No synchronization image pairs found.")
+
+        image_numbers = sorted(
+            int(filename.replace("VIS_", "").replace(".dng", "").replace(".DNG", ""))
+            for filename in synchro_pairs
+        )
+        return image_numbers
+    
+    
+    def _start_calibration_alignment(self):
+        """Start alignment of synchronization images for radiometric calibration."""
+
+        image_numbers = self._get_radiometric_image_numbers()
+        self.calibration_image_numbers = image_numbers
+
+        # Project paths
+        project_root = Path(__file__).resolve().parent.parent
+        processing_script = project_root / "run_after_preprocessing.py"
+
+        # Build processing arguments
+        arguments = [
+            str(processing_script),
+            "-i", str(self.folderMissionPath),
+            "--image-numbers", *[str(n) for n in image_numbers],
+            "--alignment-modes", "local",
+            "--max-time-difference", "0.5",
+            "--output-folder",
+            "Radiometric_Calibration/ImgIRdrone",
+            "--nir",            
+            "--calibration-selection",
+            "--progress",
+        ]
+
+        # Build subprocess environment
+        environment = QProcessEnvironment.systemEnvironment()
+
+        python_path = os.environ.get("PYTHONPATH", "")
+        project_python_path = str(project_root)
+
+        if python_path:
+            project_python_path = os.pathsep.join(
+                (project_python_path, python_path)
+            )
+
+        environment.insert("PYTHONPATH", project_python_path)
+        environment.insert("SJCONVERTERPATH", str(SJCONVERTERPATH))
+
+        # Create and configure runner
+        self.calibration_runner = CalibrationAlignmentRunner(
+            program=sys.executable,
+            arguments=arguments,
+            working_directory=project_root,
+            environment=environment,
+            parent=self,
+        )
+
+        self.calibration_runner.output.connect(self._log)
+
+        self.calibration_runner.completed.connect(
+            self._on_calibration_alignment_finished
+        )
+
+        self._log(
+            f"Radiometric calibration: aligning {len(image_numbers)} "
+            f"synchronization image pairs."
+        )
+        self._log(f"VIS image numbers: {image_numbers}")
+        self._log(f"Output folder: Radiometric_Calibration/ImgIRdrone")
+
+        # Indeterminate progress bar during calibration alignment
+        self.progress_bar.setRange(0, 0)
+
+        # Start the calibration detection process
+        self.calibration_runner.start()
+
+
+
+    def _on_phase34_stage(self, message: str) -> None:
+        """Update progress label when Phase 3.4 stage changes."""
         self.progress_label.setText(message)
         self._log(message)
 
-    def _on_phase33_finished(self, pipeline_result: dict) -> None:
-        """Handle successful completion of Phase 3.3 pipeline."""
+    def _on_phase34_finished(self, pipeline_result: dict) -> None:
+        """Handle successful completion of Phase 3 pipeline."""
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
 
@@ -1085,8 +1243,8 @@ class DialogSynchroAruco(QDialog):
         else:
             self.btn_continue.show()
 
-    def _on_phase33_error(self, error_msg: str) -> None:
-        """Handle error during Phase 3.3 pipeline execution."""
+    def _on_phase34_error(self, error_msg: str) -> None:
+        """Handle error during Phase 3.4 pipeline execution."""
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.progress_bar.setStyleSheet("QProgressBar { border: 1px solid #ccc; border-radius: 2px; background-color: #fff; }"
@@ -1499,7 +1657,6 @@ class DialogSynchroAruco(QDialog):
         """
         self.log_text.append(message)
 
-
 class ArucoOrchestrator:
     """
     Coordinate VIS and NIR ArUco detection workers and store their results.
@@ -1804,7 +1961,6 @@ class ClockOffsetDialog(QDialog):
     def value(self) -> float:
         return float(self.spinbox.value())
 
-
 class TimeShiftInputDialog(QDialog):
     """
     Modal dialog allowing the operator to manually enter a time shift value.
@@ -1865,8 +2021,6 @@ class TimeShiftInputDialog(QDialog):
         Return the manually entered time shift value (in seconds).
         """
         return float(self.spinbox.value())
-
-
 
 class TimeShiftAdjustDialog(QDialog):
     """

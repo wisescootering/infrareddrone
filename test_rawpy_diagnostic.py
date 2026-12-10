@@ -16,7 +16,7 @@ from aruco_calibration import diagnose_dng_reading
 mission_path = Path(r"C:\Air-Mission\FLY-20250919-1418-Labout_Radiometric_02")
 
 logging.info("=" * 60)
-logging.info("Phase 3.3 DNG Reading Diagnostic")
+logging.info("Phase 3.4 DNG Reading Diagnostic")
 logging.info(f"Mission: {mission_path.name}")
 logging.info("=" * 60)
 
