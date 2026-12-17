@@ -9,6 +9,9 @@ NIR_CAMERA = "M20_RAW"  # Format of the original near infrared image
 VIS_CAMERA = "DJI_RAW"  # Format of the original visible image
 CROP = 50       # Final crop after alignment  3992 x 2992 -> 3892 x 2892   (3892 - 2* PRE_CROP)x(2892 - 2* PRE_CROP)
 PRE_CROP = 4    # RawTherapee cropping from the original . DNG image   4000 x 3000 -> 3992 x 2992  (4000 - 2* PRE_CROP)x(3000 - 2* PRE_CROP)
+LINEAR_BANDS = True  # True: the multispectral bands (Step 4, ImgIRdrone/imgMultispectral) are linear in the light
+                     # received (RawTherapee's sRGB output inverted, SJCam black removed in linear). False: the
+                     # former sRGB-encoded bands (before December 2026). The alignment does not depend on it.
 VIS_CAMERA_PIX_X = 4000     # Image size (width).  Visible camera (DJI)
 VIS_CAMERA_PIX_Y = 3000     # Image size (height). Visible camera (DJI)
 VIS_LPIX = 1.6 * 10 ** -6   # Visible camera pixel size. DJI Mavic Air 2.   (1.6 micron meter)

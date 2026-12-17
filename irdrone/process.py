@@ -30,6 +30,7 @@ RAWTHERAPEEPATH = cf.RAWTHERAPEEPATH
 EXIFTOOLPATH = cf.EXIFTOOLPATH
 
 shading_correction_DJI = None
+shading_correction_DJI_linear = None   # the same map as a gain in linear light (config.LINEAR_BANDS)
 shading_correction_M20 = None
 SJCAM_M20_PROFILE_CONTROL_POINTS = {
     "R" :[(-2013.186139572626, 1.0285597058816314), (196.1657528923779, 1.0138095996814964), (672.4623430384404, 0.9758875264857452), (1240.4111479507396, 1.0150339670490343), (1686.281583682889, 1.068122341155305), (2056.884896435969, 1.204810909017386), (2396.436069270902, 1.2303145442390813), (3045.416916737508, 0.7854837645467905), (3357.444414697938, 0.3475093200941026)],
@@ -286,6 +287,41 @@ def to_16bit(data):
     return scaled.astype(np.uint16)
 
 
+# RawTherapee 5.10 develops with the sRGB tone curve: the names OutputProfile=AdobeRGB1998 / Linear of the
+# .pp3 profiles are unknown to it, it falls back on sRGB (measured: after srgb_to_linear, an image developed
+# at -1 EV is exactly half the one at 0 EV). These two functions are the exact sRGB curve and its inverse.
+def srgb_to_linear(encoded):
+    """sRGB-encoded values in [0, 1] -> linear light (float32, new array)."""
+    x = np.atleast_1d(np.asarray(encoded, dtype=np.float32))
+    linear = np.add(x, np.float32(0.055), dtype=np.float32)
+    linear *= np.float32(1 / 1.055)
+    np.maximum(linear, 0, out=linear)
+    np.power(linear, np.float32(2.4), out=linear)
+    low = x <= np.float32(0.04045)
+    linear[low] = x[low] * np.float32(1 / 12.92)
+    return linear.reshape(np.shape(encoded))
+
+
+def linear_to_srgb(linear):
+    """Linear light in [0, 1] -> sRGB-encoded values (float32, new array); for display only."""
+    x = np.atleast_1d(np.asarray(linear, dtype=np.float32))
+    encoded = np.maximum(x, 0).astype(np.float32, copy=False)
+    np.power(encoded, np.float32(1 / 2.4), out=encoded)
+    encoded *= np.float32(1.055)
+    encoded -= np.float32(0.055)
+    low = x <= np.float32(0.0031308)
+    encoded[low] = x[low] * np.float32(12.92)
+    return encoded.reshape(np.shape(linear))
+
+
+# SJCam black level: RawTherapee does not subtract it, it is still in the developed image. 0.255 is its value
+# once sRGB-encoded (the former correction, subtracted after the encoding); the same black in linear light:
+SJCAM_BLACK_ENCODED = np.float32(0.255)
+SJCAM_BLACK_LINEAR = np.float32(srgb_to_linear(SJCAM_BLACK_ENCODED))
+# A gain measured on sRGB-encoded values, as a gain in linear light: gain ** exponent.
+SHADING_ENCODED_TO_LINEAR_EXPONENT = 2.2
+
+
 class Image:
     """
     Fast image class
@@ -497,8 +533,11 @@ class Image:
     def convert_sjcam_dng(self, dng_file):
         rawimg, proxypth = load_dng(dng_file, template="SJCAM.pp3")
         self.proxy = [dng_file, proxypth]
-        bp_sjcam = np.float32(0.255)
-        rawimg -= bp_sjcam
+        # linear light: the sRGB curve inverted, then the black removed (it is an offset in linear light only)
+        linear = srgb_to_linear(rawimg) if cf.LINEAR_BANDS else None
+        if linear is not None:
+            linear -= SJCAM_BLACK_LINEAR
+        rawimg -= SJCAM_BLACK_ENCODED   # display / alignment image: unchanged
         if self.shading_correction:
             global shading_correction_M20
             if shading_correction_M20 is None:
@@ -508,10 +547,19 @@ class Image:
                 ).astype(np.float32)
                 # print("LOADING SHADING CALIB")
             rawimg *= shading_correction_M20
+            # The map was measured on (encoded - 0.255), which is proportional to the linear signal within
+            # a few % at the NIR levels (tangent of the sRGB curve at the black level): a linear gain.
+            if linear is not None:
+                linear *= shading_correction_M20
         np.clip(rawimg, 0., 1., out=rawimg)
         # self._data = ((rawimg.clip(0., 1.)**(gamma)).clip(0., 1.)*255).astype(np.uint8)
         self._data = contrast_stretching_8bit(rawimg)[0]
-        self._lineardata = rawimg
+        if linear is not None:
+            del rawimg
+            np.clip(linear, 0., 1., out=linear)
+            self._lineardata = linear
+        else:
+            self._lineardata = rawimg
     
     def get_data(self):
         if self._data is None:
@@ -521,11 +569,12 @@ class Image:
                 if "NIR" in osp.basename(self.path): # New case for pre-computed SJCam
                     self.convert_sjcam_dng(self.path)
                 else:
-                    rawimg, proxypth = load_dng(self.path, template="DJI_neutral.pp3") # COLOR MATRIX IS APPLIED, LINEAR
+                    rawimg, proxypth = load_dng(self.path, template="DJI_neutral.pp3") # COLOR MATRIX IS APPLIED, sRGB-ENCODED
                     self.proxy = [proxypth]
+                    linear = srgb_to_linear(rawimg) if cf.LINEAR_BANDS else None
                     # lens shading correction for DJI
                     if self.shading_correction:
-                        global shading_correction_DJI
+                        global shading_correction_DJI, shading_correction_DJI_linear
                         if shading_correction_DJI is None:
                             shading_correction_DJI = np.load(
                                 osp.abspath(osp.join(osp.dirname(__file__), "..", "calibration", "DJI_RAW",
@@ -533,11 +582,23 @@ class Image:
                             )
                             shading_correction_DJI = cv2.resize(
                                 shading_correction_DJI, (rawimg.shape[1], rawimg.shape[0])).astype(np.float32)
+                            # The map was measured on sRGB-encoded values: there a gain g is, in linear light,
+                            # a gain of about g**2.2 (slope of the sRGB curve in a log-log plot, 2.16 to 2.25
+                            # over the encoded values 0.5 to 0.8).
+                            shading_correction_DJI_linear = np.power(
+                                shading_correction_DJI, np.float32(SHADING_ENCODED_TO_LINEAR_EXPONENT))
                         rawimg *= shading_correction_DJI
                         np.clip(rawimg, 0., 1., out=rawimg)
+                        if linear is not None:
+                            linear *= shading_correction_DJI_linear
                     # self._data = ((rawimg**(gamma)).clip(0., 1.)*255).astype(np.uint8)
                     self._data = contrast_stretching_8bit(rawimg.clip(0., 1.))[0]
-                    self._lineardata = rawimg
+                    if linear is not None:
+                        del rawimg
+                        np.clip(linear, 0., 1., out=linear)
+                        self._lineardata = linear
+                    else:
+                        self._lineardata = rawimg
 # -------------------------------------------------------------------------------------------------------- SJCAM M20 RAW
             elif str.lower(osp.basename(self.path)).endswith("raw"):
                 conv_dir = self.conv_dir
