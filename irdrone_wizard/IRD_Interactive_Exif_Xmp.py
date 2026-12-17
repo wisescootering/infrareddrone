@@ -9,6 +9,7 @@ from pathlib import Path
 import json
 # -------------- IRDrone Library ------------------------------------
 import IRD_Interactive_utils as Uti
+from config import EXIFTOOLPATH
 
 
 
@@ -85,7 +86,6 @@ def get_EXIF_XMP(pth: Path, index, utilise_cache=False, verbose: bool = False):
 
     """
 
-    from config import EXIFTOOLPATH
     if not Path(EXIFTOOLPATH).exists():
         print(f"error  ExifTool was not found at {EXIFTOOLPATH} (set EXIFTOOLPATH)")
         return

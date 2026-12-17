@@ -15,13 +15,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 import subprocess
 import psutil
+import traceback
 # -------------------- Image Library ------------------------------
+
 # -------------- PyQt6 Library ------------------------------------
 from PyQt6 import QtCore
 from PyQt6.QtCore import QObject, pyqtSignal, QRunnable
 
 
-# -------------- IRDrone Library ------------------------------------
+# -------------------------------------------------------------------
+#     bib IRD_Interactive
+# -------------------------------------------------------------------
 import IRD_Interactive_utils as Uti
 from IRD_Interactive_utils import safe_path
 import IRD_interactive_geo as Geo
@@ -33,6 +37,7 @@ from IRD_Interactive_diskspace import (DiskFullError, DISK_NEARLY_FULL_BYTES, fr
                                        is_valid_json_file, write_json_atomic)
 from irdrone.file_utils import glob_ci
 from visible_mission import vis_entry
+from aruco_calibration import run_radiometric_calibration
 
 
 # --------------------------------------------------------------------------------------------
@@ -815,7 +820,6 @@ class TimeShiftWorker(QRunnable):
 def error_text(error: BaseException) -> str:
     """Message of an error sent to the window: the type is kept (a bare
     KeyError reads 'sync'), the traceback goes to the console (session log)."""
-    import traceback
     traceback.print_exception(type(error), error, error.__traceback__)
     if isinstance(error, (Aru.SyncDataError, Aru.DevelopmentError)):
         return str(error)
@@ -1063,7 +1067,6 @@ class CreateExif(QtCore.QObject):
 
         except Exception as e1:
             print(f"[ERROR] CreateExif __init__: {e1}")
-            import traceback
             traceback.print_exc()
 
     def update_exif_json(self, exif_path: Path, key: str, value):
@@ -1735,7 +1738,7 @@ class Phase34Worker(QRunnable):
     """
     Worker to run Phase 3.4 ArUco radiometric calibration pipeline in a separate thread.
 
-    Executes run_phase_3_4_pipeline asynchronously and emits signals for progress updates.
+    Executes run_radiometric_calibration() asynchronously and emits signals for progress updates.
     """
 
     def __init__(self, mission_path: Path):
@@ -1746,7 +1749,6 @@ class Phase34Worker(QRunnable):
     def run(self):
         """Execute Phase 3.4 pipeline in a separate thread."""
         try:
-            from aruco_calibration import run_phase_3_4_pipeline
 
             def progress_callback(message: str, percent=None):
                 """Callback to display radiometric calibration progress."""
@@ -1754,7 +1756,7 @@ class Phase34Worker(QRunnable):
                     self.signals.stage.emit(message.strip())
 
             # Execute the pipeline
-            pipeline_result = run_phase_3_4_pipeline(self.mission_path, progress_callback)
+            pipeline_result = run_radiometric_calibration(self.mission_path, progress_callback)
 
             # Emit the result
             if pipeline_result:
@@ -1763,7 +1765,6 @@ class Phase34Worker(QRunnable):
                 self.signals.error.emit("Pipeline returned no results")
 
         except Exception as e:
-            import traceback
             error_msg = f"Phase 3.4 pipeline error: {str(e)}\n{traceback.format_exc()}"
             self.signals.error.emit(error_msg)
 

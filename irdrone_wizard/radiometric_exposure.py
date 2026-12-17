@@ -13,6 +13,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Dict, Optional, Any
 
+import numpy as np
+
 
 EXIF_KEYS = (
     "ExposureTime",
@@ -158,3 +160,25 @@ def load_exposure_data(mission_path: Path) -> Dict[str, Dict]:
         }
 
     return exposure_results
+
+def compute_exposure_references(
+    exposure_data: Dict[str, Dict]
+    ) -> Dict[str, Optional[float]]:
+    """Calculate median VIS and NIR exposure factors over all shoot points."""
+
+    factors = {"VIS": [], "NIR": []}
+
+    for shoot_point in exposure_data.values():
+        for camera in ("VIS", "NIR"):
+            record = shoot_point.get(camera)
+            if not record:
+                continue
+
+            factor = record.get("ExposureFactor")
+            if factor is not None and factor > 0:
+                factors[camera].append(float(factor))
+
+    return {
+        camera: float(np.median(values)) if values else None
+        for camera, values in factors.items()
+    }

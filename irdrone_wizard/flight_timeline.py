@@ -38,6 +38,13 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import cv2
+import rawpy
+
+# -----------------------------------------------------------------------------------
+# IRDrone imports
+# -----------------------------------------------------------------------------------
+import mission_type as MT
 
 MOBILE_ID = 0                      # rotating marker of the synchronisation target
 FIXED_IDS = (5, 22, 16, 13)        # fixed markers around the turntable
@@ -170,8 +177,6 @@ def list_frames(mission: Path, band: str) -> List[Frame]:
 # ---------------------------------------------------------------------------
 def read_preview(path: Path, full_fallback: bool = True):
     """BGR preview of a DNG: the embedded JPEG (fast), else a half size demosaic."""
-    import cv2
-    import rawpy
     with rawpy.imread(str(path)) as raw:
         try:
             thumb = raw.extract_thumb()
@@ -195,7 +200,6 @@ _DETECTOR = None
 def _aruco_detector():
     global _DETECTOR
     if _DETECTOR is None:
-        import cv2
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         _DETECTOR = cv2.aruco.ArucoDetector(dictionary, cv2.aruco.DetectorParameters())
     return _DETECTOR
@@ -206,7 +210,6 @@ def detect_mobile_marker(img) -> Tuple[Optional[float], Optional[float]]:
 
     The angle is the direction of the first marker edge in the image, the same
     for both cameras up to their mounting: enough for a coarse synchronisation."""
-    import cv2
     gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     corners, ids, _ = _aruco_detector().detectMarkers(gray)
     if ids is None:
@@ -269,7 +272,6 @@ class FrameScanner:
         self.dirty = False
 
     def process(self, frame: Frame, detect: bool) -> None:
-        import cv2
         path = band_folder(self.mission, self.band) / frame.name
         key = _file_key(path)
         entry = self.cache.get(frame.name)
@@ -602,7 +604,6 @@ def prepare_band(mission: Path, band: str, cancelled: Callable[[], bool] = lambd
     images): thumbnails and target detections land in the cache."""
     frames = list_frames(mission, band)
     if band == "VIS":
-        import mission_type as MT
         scan_vis(mission, frames, lambda i: frame_done(i, len(frames)), cancelled,
                  detect_target=not MT.is_visible(mission))
     else:
@@ -620,7 +621,7 @@ def analyse_mission(mission: Path, progress: Progress = None,
 
     A visible only mission (mission_type.VISIBLE) has no infrared and no
     synchronisation: no target detection, no sync window, the survey only."""
-    import mission_type as MT
+
     mission = Path(mission)
     visible_only = MT.is_visible(mission)
     report = progress or (lambda p, s: None)

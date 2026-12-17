@@ -325,7 +325,7 @@ def lut8(balance: Balance, band: str) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-#  EXIF Exposure Compensation (Phase 3.2)
+#  EXIF Exposure Compensation (Phase 3.4)
 # ---------------------------------------------------------------------------
 def exif_exposure_factor(exif_dict: dict) -> float:
     """
@@ -333,6 +333,7 @@ def exif_exposure_factor(exif_dict: dict) -> float:
 
     Élimine l'effet du temps de pose, ISO et ouverture pour normaliser
     les images à une exposition de référence.
+
 
     Paramètres EXIF attendus :
       ExposureTime (float ou str): temps pose en secondes (ex: "1/240" ou 0.00416...)
@@ -366,8 +367,68 @@ def exif_exposure_factor(exif_dict: dict) -> float:
     factor = (t * s / 100.0) / (f_n ** 2)
     return factor
 
-
 def get_exif_for_band(mission: Path, number: int, band_index: int) -> Optional[dict]:
+    """Get EXIF data for a specific band using original VIS/NIR filenames.
+
+    Maps the shoot point through its original VIS filename, then retrieves
+    the corresponding VIS or rank-1 NIR EXIF data.
+    """
+    mission = Path(mission)
+    try:
+        shoot_points_file = mission / "AerialPhotography" / "shoot_points.json"
+        if not shoot_points_file.exists():
+            logging.debug(f"shoot_points.json not found for shoot point {number}")
+            return None
+
+        with open(shoot_points_file, encoding='utf-8') as f:
+            shoot_data = json.load(f)
+
+        shoot_points = shoot_data.get("shoot_points", [])
+
+        # Find the shoot point using the original VIS filename
+        vis_filename = f"VIS_{number:04d}.dng"
+
+        shoot_point = next(
+            (sp for sp in shoot_points
+             if sp.get("VIS", {}).get("FileName", "").lower() == vis_filename.lower()),
+            None
+        )
+
+        if shoot_point is None:
+            logging.debug(f"VIS image {vis_filename} not found in shoot_points.json")
+            return None
+
+        vis_info = shoot_point.get("VIS", {})
+
+        if band_index < 3:
+            filename = vis_info.get("FileName")
+            exif_folder = "VIS"
+        else:
+            nir_list = shoot_point.get("NIR", [])
+            nir_info = next((n for n in nir_list if n.get("rank") == 1), None)
+            if not nir_info:
+                logging.debug(f"NIR rank 1 not found for shoot point {number}")
+                return None
+            filename = nir_info.get("FileName")
+            exif_folder = "NIR"
+
+        if not filename:
+            return None
+
+        exif_filename = filename.replace(".dng", ".exif")
+        exif_path = mission / "AerialPhotography" / exif_folder / exif_filename
+
+        if exif_path.exists():
+            with open(exif_path, encoding='utf-8') as f:
+                return json.load(f)
+
+        logging.debug(f"EXIF file not found: {exif_path}")
+
+    except Exception as e:
+        logging.debug(f"Cannot read EXIF for band {band_index} of shoot point {number}: {e}")
+
+    return None
+
     """Get EXIF data for a specific band (Phase 3.2 bug fix).
 
     Maps shoot_point number to original VIS/NIR filenames via shoot_points.json,
@@ -391,11 +452,36 @@ def get_exif_for_band(mission: Path, number: int, band_index: int) -> Optional[d
         with open(shoot_points_file, encoding='utf-8') as f:
             shoot_data = json.load(f)
 
+     
         # Find the shoot point with this index (0-based)
         shoot_points = shoot_data.get("shoot_points", [])
         if number < 0 or number >= len(shoot_points):
             logging.debug(f"Shoot point {number} out of range")
             return None
+        # Debug: print the requested shoot point number
+        print(f"\n[EXIF DEBUG] Shoot point demandé : IRD_{number:04d}")
+        # Find the shoot point using the original VIS filename
+        vis_filename = f"VIS_{number:04d}.dng"
+        shoot_point = next(
+            (sp for sp in shoot_points
+            if sp.get("VIS", {}).get("FileName", "").lower() == vis_filename.lower()),
+            None
+        )
+        if shoot_point is None:
+            print(f"[EXIF DEBUG] VIS not found: {vis_filename}")
+            return None
+        print(f"[EXIF DEBUG] VIS found: {shoot_point['VIS']['FileName']}")
+        # end Debug: print the requested shoot point number
+
+        nir_list = shoot_point.get("NIR", [])
+        nir_info = next((n for n in nir_list if n.get("rank") == 1), None)
+
+        if nir_info:
+            print(f"[EXIF DEBUG] NIR rank 1: {nir_info.get('FileName')}")
+        else:
+            print("[EXIF DEBUG] No NIR rank 1 found")
+
+
 
         shoot_point = shoot_points[number]
 
@@ -406,6 +492,7 @@ def get_exif_for_band(mission: Path, number: int, band_index: int) -> Optional[d
             filename = vis_info.get("FileName", f"VIS_{number:04d}.dng")
             exif_filename = filename.replace(".dng", ".exif")
             exif_path = mission / "AerialPhotography" / "VIS" / exif_filename
+            print(f"[EXIF DEBUG] VIS file: {exif_filename}")
         else:  # NIR from SJCam (use rank 1 - closest in time)
             nir_list = shoot_point.get("NIR", [])
             if not nir_list:
@@ -418,83 +505,110 @@ def get_exif_for_band(mission: Path, number: int, band_index: int) -> Optional[d
 
         if exif_path.exists():
             with open(exif_path, encoding='utf-8') as f:
-                return json.load(f)
+                exif = json.load(f)
+
+            print(f"[EXIF DEBUG] {exif_path.name}: "
+                f"ExposureTime={exif.get('ExposureTime')}, "
+                f"ISO={exif.get('ISO')}, "
+                f"FNumber={exif.get('FNumber')}")
+
+            return exif
     except Exception as e:
         logging.debug(f"Cannot read EXIF for band {band_index} of shoot point {number}: {e}")
     return None
 
-
 def normalize_by_exif_per_band(mission: Path, number: int, bands: np.ndarray,
                                reference_exif: Optional[dict] = None) -> Tuple[np.ndarray, dict]:
-    """Normalise bands by individual EXIF data (Phase 3.2 bug fix).
+    """Apply the mission radiometric calibration to the four image bands.
 
-    Each band (R,G,B,NIR) has its own EXIF file, may have different exposures.
-    Normalises all bands relative to the first (reference) image.
-
-    Parameters:
-      mission: Path to mission
-      number: Image number (IRD_XXXX)
-      bands: H x W x 4, uint16 (0-65535)
-      reference_exif: EXIF of reference image (defaults to first band's EXIF)
-
-    Returns:
-      (normalized_bands, exif_summary): Tuple of normalized array and EXIF metadata
+    Exposure references and radiometric lines are shared with Step 6.
+    The optional reference_exif argument is retained for compatibility.
     """
+    import json
+
     mission = Path(mission)
+    calibration_path = (
+        mission / "Radiometric_Calibration" /
+        "aruco_calibration_results" / "radiometric_line.json"
+    )
+
+    if not calibration_path.is_file():
+        raise FileNotFoundError(
+            f"Radiometric calibration file is missing: {calibration_path}"
+        )
+
+    with calibration_path.open("r", encoding="utf-8") as f:
+        calibration = json.load(f)
+
+    references = calibration.get("exposure_reference_factor", {})
+    lines = calibration.get("radiometric_lines", {})
+
     exif_data_dict = {}
+    factors = []
+    band_parameters = []
 
-    # Get EXIF for each band
-    exif_per_band = []
+    # Validate all four bands before modifying any data.
     for band_idx in range(4):
+        camera = "NIR" if band_idx == 3 else "VIS"
+        reference = references.get(camera)
+
+        if reference is None or float(reference) <= 0:
+            raise ValueError(
+                f"Invalid {camera} exposure reference in {calibration_path}"
+            )
+
         exif = get_exif_for_band(mission, number, band_idx)
-        exif_per_band.append(exif)
-        if exif:
-            exif_data_dict[f"band_{band_idx}"] = exif
+        if not exif:
+            raise ValueError(
+                f"Missing EXIF for band {band_idx} of image {number}"
+            )
 
-    # Fallback: if reference_exif not provided, use first band's EXIF
-    if reference_exif is None and exif_per_band[0]:
-        reference_exif = exif_per_band[0]
+        factor = exif_exposure_factor(exif)
+        if factor is None or factor <= 0:
+            raise ValueError(
+                f"Invalid exposure factor for band {band_idx} of image {number}"
+            )
 
-    if reference_exif is None:
-        logging.warning(f"No EXIF data found for normalization of image {number}")
-        return bands, None
+        line = lines.get(f"band_{band_idx}")
+        if not line or not line.get("success"):
+            raise ValueError(
+                f"Missing or invalid radiometric line for band {band_idx}"
+            )
 
-    reference_factor = exif_exposure_factor(reference_exif)
+        a = float(line["a"])
+        b = float(line["b"])
+
+        exif_data_dict[f"band_{band_idx}"] = exif
+        factors.append(float(factor))
+        band_parameters.append((float(reference), a, b))
+
     normalized = bands.copy()
 
-    # Normalise each band with its own EXIF
-    for band_idx in range(4):
-        if exif_per_band[band_idx] is None:
-            logging.debug(f"No EXIF for band {band_idx}, skipping normalization")
-            continue
+    for band_idx, (reference, a, b) in enumerate(band_parameters):
+        ratio = reference / factors[band_idx]
 
-        factor = exif_exposure_factor(exif_per_band[band_idx])
-        if abs(factor) < 1e-6:
-            continue
+        X = bands[:, :, band_idx].astype(np.float32) * np.float32(ratio)
+        reflectance = np.float32(a) * X + np.float32(b)
 
-        ratio = reference_factor / factor
+        normalized[:, :, band_idx] = np.clip(
+            65535.0 * reflectance, 0, 65535
+        ).astype(np.uint16)
 
-        # Normalise this band
-        band_data = normalized[:, :, band_idx]
-        if band_data.dtype == np.uint16:
-            normalized[:, :, band_idx] = np.clip(
-                band_data.astype(np.float32) * ratio, 0, 65535
-            ).astype(np.uint16)
-        else:
-            normalized[:, :, band_idx] = np.clip(band_data * ratio, 0, 1)
+        logging.debug(
+            f"Band {band_idx}: reference={reference:.8f}, "
+            f"factor={factors[band_idx]:.8f}, ratio={ratio:.4f}, "
+            f"a={a:.8f}, b={b:.6f}"
+        )
 
-        logging.debug(f"Band {band_idx}: factor={factor:.6f}, ratio={ratio:.4f}")
-
-    # Return summary: enabled + reference factor + per-band EXIF
     summary = {
         "enabled": True,
-        "reference_factor": float(reference_factor),
-        "reference_band": 0,  # Always normalize to first band (DJI Red)
+        "exposure_reference_factor": references,
+        "exposure_factors": factors,
+        "radiometric_lines": lines,
         "exif_data": exif_data_dict
     }
 
     return normalized, summary
-
 
 def normalize_by_exif(bands: np.ndarray, exif_dict: dict,
                       reference_factor: Optional[float] = None) -> np.ndarray:
@@ -698,11 +812,12 @@ def write_point(mission: Path, number: int, settings: Settings, metadata: bool =
       number: Image number (IRD_XXXX)
       settings: Spectral balance settings
       metadata: Copy metadata to balanced images
-      use_exif_compensation: Normalize by EXIF exposure factors (Phase 3.2)
-        If True, computes reference factor from DJI images and normalizes
+      use_exif_compensation: Normalize by  Phase 3.4
+        If True, computes reference factor and normalizes
         all images relative to it before spectral balance.
 
-    Returns the record written."""
+    Returns the record written.
+    """
     import cv2
     import shutil
     from image_io import imwrite
@@ -715,18 +830,17 @@ def write_point(mission: Path, number: int, settings: Settings, metadata: bool =
     signatures = [_signature(p) for p in sources]
     bands = read_bands(sources)
 
-    # Phase 3.2: EXIF Compensation (optional) - BUG FIX: per-band EXIF
+    # Radiometric calibration (shared with Step 6)
     exif_compensation_record = None
     if use_exif_compensation:
-        try:
-            bands, exif_summary = normalize_by_exif_per_band(mission, number, bands)
-            if exif_summary and exif_summary.get("enabled"):
-                exif_compensation_record = exif_summary
-                logging.info(f"EXIF compensation applied: ref_factor={exif_summary['reference_factor']:.6f}")
-            else:
-                logging.warning(f"EXIF compensation could not be applied for image {number}")
-        except Exception as e:
-            logging.warning(f"EXIF compensation failed for image {number}: {e}")
+        bands, exif_summary = normalize_by_exif_per_band(
+            mission, number, bands
+        )
+        exif_compensation_record = exif_summary
+        logging.info(
+            f"Radiometric calibration applied to image {number}: "
+            f"references={exif_summary['exposure_reference_factor']}"
+        )
 
     balance = settings.balance_for(number)
     applied = effective(balance, stats_copy(bands))
@@ -758,7 +872,25 @@ def write_point(mission: Path, number: int, settings: Settings, metadata: bool =
         "source_files": [str(p.relative_to(mission)) for p in sources],
         "exif_compensation": exif_compensation_record if use_exif_compensation else None
     }
+    
     _write_json(record_path(mission, number), record)
+
+    # Generate the balanced histogram.
+    try:
+        import IRD_Interactive_histogram_analysis as histogram_analysis
+
+        histogram_analysis.plot_quadruplet_histogram(
+            {i + 1: path for i, path in enumerate(targets)},
+            f"{number:04d}",
+            "Balanced",
+            targets[0].parent
+        )
+
+    except Exception:
+        logging.exception(
+            f"Cannot generate balanced histogram for IRD_{number:04d}"
+        )
+
     return record
 
 

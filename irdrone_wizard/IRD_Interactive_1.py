@@ -22,6 +22,8 @@ from PyQt6.QtGui import QPixmap, QImage, QColor, QIcon, QRegularExpressionValida
 from PyQt6 import QtCore
 from PyQt6.QtCore import Qt, pyqtSignal, QRegularExpression, QUrl
 
+import matplotlib.pyplot as plt
+
 # -------------- IRDrone Library ------------------------------------
 import IRD_Interactive_utils as Uti
 import IRD_Interactive_help as Help
@@ -876,7 +878,6 @@ class Window_create_file_structure(QDialog):
             self._last_plot_data = (distance_cum, alt_ground_norm, alt_sea_level_norm)
 
             # Tracer dans le thread principal, de manière sûre
-            import matplotlib.pyplot as plt
             plt.figure(figsize=(12, 5))
             plt.plot(distance_cum, alt_sea_level_norm, label="Drone")
             plt.plot(distance_cum, alt_ground_norm, label="Sol")
@@ -952,7 +953,6 @@ class Window_create_file_structure(QDialog):
         Not used by the pipeline, which saves ``fly_vertical_profil.png``
         instead (see ``on_alti_plot_data``).
         """
-        import matplotlib.pyplot as plt
 
         plt.figure(figsize=(12, 5))
 

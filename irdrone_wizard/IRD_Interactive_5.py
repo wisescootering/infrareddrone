@@ -41,7 +41,8 @@ import imageio
 # ----------------------------------------------------
 from PyQt6.QtGui import (
     QPixmap,
-    QImage
+    QImage,
+    QColor
 )
 from PyQt6.QtCore import (
     Qt,
@@ -90,13 +91,17 @@ import IRD_Interactive_GeoRef as GeoRef
 from IRD_Interactive_contours import DEFAULT_GRID_STEP_M, generate_ortho_dtm
 import IRD_Interactive_look as Look
 from IRD_Interactive_look import DIALOG_STYLE, MESSAGE_STYLE, PRIMARY_STYLE, SECONDARY_STYLE
+import IRD_Interactive_ODM as ODM
 from IRD_Interactive_ODM import (
     DockerUnavailableError,
     ODMMappingError,
     read_orthophoto_preview,
     run_odm,
 )
-import IRD_Interactive_ODM as ODM
+import radiometric_correction
+import IRD_Interactive_map as Map
+from IRD_Interactive_Spectral_Balance import SpectralBalanceDialog
+
 
 
 # Shown in the preview area when no result is displayed yet.
@@ -333,7 +338,7 @@ class ODMSelectionDialog(QDialog):
     def _build_radiometric_group(self, mission_folder, settings) -> QGroupBox:
         """The bands of the map, one explicit choice: the originals, the linearly corrected ones (exposure)
         or, when a spectral balance is set, the balanced ones. Hidden for a visible only mission."""
-        import radiometric_correction
+    
         group = QGroupBox("Radiometric correction")
         group_layout = QVBoxLayout(group)
         self.radio_original = QRadioButton("Original images (as written by Step 4, not corrected)")
@@ -486,8 +491,7 @@ class ODMSelectionDialog(QDialog):
     def _build_map(self, mission: Path):
         """Map of the shoot points (None without positions): a help, never a blocker."""
         try:
-            import IRD_Interactive_map as Map
-            from PyQt6.QtGui import QColor
+
             self.mission_folder = mission
             self._selected: set = set()
             self._eligible: set = set()
@@ -1002,7 +1006,7 @@ class DialogGeoRef(QDialog):
         """The spectral balance window (refused while ODM or the DTM runs: ODM reads the balanced images)."""
         if self.odm_worker is not None or self.dtm_worker is not None:
             return
-        from IRD_Interactive_Spectral_Balance import SpectralBalanceDialog
+
         try:
             dialog = SpectralBalanceDialog(Path(self.folderMissionPath), parent=self)
         except Exception as error:

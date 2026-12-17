@@ -42,6 +42,10 @@ from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LightSource, Normalize
 from matplotlib.figure import Figure
 
+# ----------------------------------------------------
+#     bib IRD_Interactive
+# ----------------------------------------------------  
+
 import IRD_Interactive_GeoRef as GeoRef
 from IRD_interactive_geo import get_altitudes
 

@@ -19,9 +19,15 @@ from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QStackedWidget,
                              QVBoxLayout, QWidget)
 
+# ----------------------------------------------------
+#     bib IRD_Interactive
+# ----------------------------------------------------      
+
 import IRD_Interactive_look as Look
 import IRD_Interactive_progress as Progress
 import mission_type as MT
+import flight_map as F
+import IRD_Interactive_map as MapV
 
 STEP_TITLES = {
     1: ("Mission", "Copy the images from the SD cards"),
@@ -574,7 +580,7 @@ class HomePage(QStackedWidget):
 
     def _update_map(self, folder: Path):
         """Flight map of the mission (built again only when its files changed)."""
-        import flight_map as F
+        
 
         def stamp(path):
             try:

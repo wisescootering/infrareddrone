@@ -18,6 +18,9 @@ from PyQt6.QtGui import QDesktopServices, QFont, QFontDatabase, QGuiApplication
 from PyQt6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
                              QProgressBar, QProgressDialog, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
+# ----------------------------------------------------
+#     bib IRD_Interactive
+# ----------------------------------------------------  
 import config
 import diagnostic
 import IRD_Interactive_look as Look

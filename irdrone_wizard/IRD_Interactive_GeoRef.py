@@ -90,11 +90,14 @@ from PyQt6.QtWidgets import (
     QFileDialog,
 )
 
+# ----------------------------------------------------
+#     bib IRD_Interactive
+# ----------------------------------------------------  
 
 from IRD_interactive_geo import data_sig
 import IRD_Interactive_utils as Uti
 from irdrone.file_utils import find_ci, glob_ci
-
+import mission_type
 
 # External tool paths: one lookup for the whole project, see config.py.
 from config import require_tool
@@ -754,9 +757,9 @@ def georeference_tiff_MNT(tif_path,
         # 2D shaded map of the DTM (same figure as the ODM "DTM + contours" map).
         # It is a bonus output: a failure must never prevent the GeoTIFF from being saved.
         try:
-            t0 = time.perf_counter()
             import IRD_Interactive_contours as Contours  # lazy import: contours imports this module
-
+            t0 = time.perf_counter()
+        
             # Full DTM over the orthorectification grid (no NaN outside the image footprint).
             elevation_map = (Zg_grid + (Z_cam_sealevel - Z_cam_nadir)).astype(np.float32)
             left0, top0 = transform.c, transform.f
@@ -3932,7 +3935,7 @@ def georef_main(image_callback=None, mission_parameters=None, result_callback=No
             mission_parameters["File path mission"]
         )
 
-        import mission_type
+
         visible_only = mission_type.is_visible(mission_parameters) or mission_type.is_visible(folder_mission)
         folder_input, list_img_name, list_img, list_path = choose_images(
             folder_mission, visible_only=visible_only

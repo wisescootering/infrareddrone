@@ -30,6 +30,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 import spectral_balance as SB
+import radiometric_exposure
 
 FOLDER = Path("ImgIRdrone") / "img_Radiometric_Multispectral"
 RECIPE_NAME = "radiometric_correction.json"
@@ -99,12 +100,24 @@ def exposure_references(mission: Path, numbers: List[int]) -> Dict[str, Optional
     return {camera: (float(np.median(values)) if values else None) for camera, values in found.items()}
 
 
-def _exposure(mission: Path, number: int, bands: np.ndarray, context: dict) -> Tuple[np.ndarray, dict]:
+def _exposure_old(mission: Path, number: int, bands: np.ndarray, context: dict) -> Tuple[np.ndarray, dict]:
     """Exposure: every band times the reference of its camera over its own factor. A band without usable EXIF
     data is left as it is (the image is then counted as not corrected)."""
     references = context.get("exposure_references") or {}
+
+    radiometric_lines = context.get("radiometric_lines") or {}
+
+    for band, line in radiometric_lines.items():
+        print(
+            f"[RADIOMETRIC LINE] {band}: "
+            f"a={line.get('a')}, b={line.get('b')}"
+        )
     out = bands.copy()
     ratios: List[Optional[float]] = []
+
+    NIR_TEST_GAIN = 2.42
+
+
     for band in range(4):
         reference = references.get("NIR" if band == 3 else "VIS")
         exif = SB.get_exif_for_band(mission, number, band)
@@ -114,9 +127,135 @@ def _exposure(mission: Path, number: int, bands: np.ndarray, context: dict) -> T
             ratios.append(None)
             continue
         ratio = reference / factor
-        out[..., band] = np.clip(bands[..., band].astype(np.float32) * np.float32(ratio), 0, 65535).astype(np.uint16)
-        ratios.append(round(float(ratio), 6))
+        # Temporary diagnostic: compare constant gain with radiometric line.              
+        if band == 3 and number == 201:
+            line = radiometric_lines.get("band_3")
+
+            if line and line.get("success"):
+                a = float(line["a"])
+                b = float(line["b"])
+
+                print("\n[NIR PIXEL COMPARISON] IRD_0201")
+                print(
+                    "DN       X         Reflectance   "
+                    "K=2.42       Radiometric   Line gain   Diff. %"
+                )
+
+                height, width = bands.shape[:2]
+
+                # Sample 25 pixels on a regular 5x5 grid.
+                for row in range(5):
+                    for col in range(5):
+                        y = int((row + 0.5) * height / 5)
+                        x = int((col + 0.5) * width / 5)
+
+                        dn = float(bands[y, x, 3])
+                        X = dn * ratio * (0.00016298669865552276 / reference)
+                        reflectance = a * X + b
+
+                        current = dn * ratio * NIR_TEST_GAIN
+                        radiometric = 65535.0 * reflectance
+
+                        line_gain = radiometric / X if X > 0 else 0.0
+                        difference = (
+                            (line_gain / NIR_TEST_GAIN - 1.0) * 100.0
+                        )
+
+                        print(
+                            f"{dn:7.0f} {X:9.1f} "
+                            f"{reflectance:12.4f} "
+                            f"{current:11.1f} "
+                            f"{radiometric:13.1f} "
+                            f"{line_gain:10.3f} "
+                            f"{difference:+8.1f}"
+                        )        
+        # out[..., band] = np.clip(bands[..., band].astype(np.float32) * np.float32(ratio), 0, 65535).astype(np.uint16)
+        gain = NIR_TEST_GAIN if band == 3 else 1.0
+        out[..., band] = np.clip(
+            bands[..., band].astype(np.float32) * np.float32(ratio * gain),
+            0, 65535
+        ).astype(np.uint16)
+
+        print(
+            f"[EXPOSURE DEBUG] IRD_{number:04d} "
+            f"band={band + 1} "
+            f"reference={reference:.8f} "
+            f"factor={factor:.8f} "
+            f"ratio={ratio:.4f}"
+            f"ratio*gain={ratio*gain:.4f}"
+        )
+
+        # ratios.append(round(float(ratio), 6))
+        ratios.append(round(float(ratio * gain), 6))
     return out, {"applied": all(r is not None for r in ratios), "ratios": ratios}
+
+
+
+def _exposure(mission: Path, number: int, bands: np.ndarray, context: dict) -> Tuple[np.ndarray, dict]:
+    """Apply exposure normalization and radiometric calibration to each band.
+    A band without usable EXIF data or a valid radiometric line is left unchanged.
+    """
+    references = context.get("exposure_references") or {}
+    radiometric_lines = context.get("radiometric_lines") or {}
+
+    out = bands.copy()
+    ratios: List[Optional[float]] = []
+
+    for band in range(4):
+        camera = "NIR" if band == 3 else "VIS"
+        reference = references.get(camera)
+
+        exif = SB.get_exif_for_band(mission, number, band)
+        factor = SB.exif_exposure_factor(exif) if exif else None
+
+        line = radiometric_lines.get(f"band_{band}")
+
+        if (
+            not reference
+            or not factor
+            or factor <= 0
+            or not line
+            or not line.get("success")
+        ):
+            logging.warning(
+                f"Radiometric correction impossible for band {band + 1} "
+                f"of image {number}: missing exposure data or radiometric line"
+            )
+            ratios.append(None)
+            continue
+
+        ratio = reference / factor
+        a = float(line["a"])
+        b = float(line["b"])
+
+        # Normalize exposure, then apply the radiometric line.
+        X = bands[..., band].astype(np.float32) * np.float32(ratio)
+        reflectance = np.float32(a) * X + np.float32(b)
+
+        out[..., band] = np.clip(
+            65535.0 * reflectance,
+            0, 65535
+        ).astype(np.uint16)
+
+        print(
+            f"[EXPOSURE DEBUG] IRD_{number:04d} "
+            f"band={band + 1} "
+            f"reference={reference:.8f} "
+            f"factor={factor:.8f} "
+            f"ratio={ratio:.4f} "
+            f"a={a:.8f} "
+            f"b={b:.6f}"
+        )
+
+        ratios.append(round(float(ratio), 6))
+
+    return out, {
+        "applied": all(r is not None for r in ratios),
+        "ratios": ratios
+    }
+
+
+
 
 
 CORRECTIONS: Dict[str, Callable] = {"exposure": _exposure}
@@ -181,9 +320,28 @@ def write_point(mission: Path, number: int, steps: Tuple[str, ...] = STEPS, cont
     finally:
         for tmp in tmps:
             tmp.unlink(missing_ok=True)
+    
     for sidecar in sources[0].parent.glob(f"IRD_{number:04d}_*.exif"):
         shutil.copy2(sidecar, targets[0].parent / sidecar.name)
+
+    # Generate the radiometric histogram.
+    try:
+        import IRD_Interactive_histogram_analysis as histogram_analysis
+
+        histogram_analysis.plot_quadruplet_histogram(
+            {i + 1: path for i, path in enumerate(targets)},
+            f"{number:04d}",
+            "Radiometric",
+            targets[0].parent
+        )
+
+    except Exception:
+        logging.exception(
+            f"Cannot generate radiometric histogram for IRD_{number:04d}"
+        )
+
     return {"sources": signatures, "steps": records}
+
 
 
 def apply_to_manifest(mission: Path, manifest: dict, log: Callable[[str], None] = print,
@@ -193,6 +351,23 @@ def apply_to_manifest(mission: Path, manifest: dict, log: Callable[[str], None] 
     that are missing or out of date are written, then the files of each image point to them.
 
     Returns a summary {"written", "up_to_date", "images", "not_corrected", "folder", "steps"}."""
+
+    def load_radiometric_lines(mission: Path) -> Optional[dict]:
+        """Load the radiometric calibration lines from Phase 3.4."""
+        path = (Path(mission) / "Radiometric_Calibration" /
+                "aruco_calibration_results" / "radiometric_line.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return None
+
+        lines = data.get("radiometric_lines")
+        if not isinstance(lines, dict):
+            return None
+
+        return lines
+
     mission = Path(mission)
     quartets = manifest.get("image_quartets") or []
     numbers = []
@@ -200,7 +375,34 @@ def apply_to_manifest(mission: Path, manifest: dict, log: Callable[[str], None] 
         files = quartet.get("files") or {}
         if list(files) == list(SB.BANDS) and SB.number_of(files["red"]) is not None:
             numbers.append(SB.number_of(files["red"]))
-    context = {"exposure_references": exposure_references(mission, numbers)}
+    context = {
+            "exposure_references": radiometric_exposure.compute_exposure_references(
+            radiometric_exposure.load_exposure_data(mission)),
+            "radiometric_lines": load_radiometric_lines(mission)
+    }
+    # Temporary diagnostic: compare the NIR radiometric line with constant gain K.
+    lines = context.get("radiometric_lines") or {}
+    nir_line = lines.get("band_3")
+
+    if nir_line and nir_line.get("success"):
+        a = float(nir_line["a"])
+        b = float(nir_line["b"])
+        constant_gain = 2.42
+
+        print("\n[NIR RADIOMETRIC DIAGNOSTIC]")
+        print("X       Reflectance   Line gain   K gain   Difference")
+
+        for x in (5000, 10000, 15000, 20000):
+            reflectance = a * x + b
+            line_gain = 65535.0 * reflectance / x
+            difference = (line_gain / constant_gain - 1.0) * 100.0
+
+            print(
+                f"{x:5d}    {reflectance:10.4f}   "
+                f"{line_gain:8.3f}   {constant_gain:6.2f}   "
+                f"{difference:+8.1f}%"
+            )
+
     header = _recipe_header(steps, context)
     recipe = load_recipe(mission)
     if not recipe or any(recipe.get(key) != value for key, value in header.items()):
@@ -236,3 +438,4 @@ def apply_to_manifest(mission: Path, manifest: dict, log: Callable[[str], None] 
     return {"written": written, "up_to_date": up_to_date, "images": written + up_to_date,
             "not_corrected": not_corrected, "folder": str(folder(mission)), "steps": list(steps),
             "references": context["exposure_references"]}
+

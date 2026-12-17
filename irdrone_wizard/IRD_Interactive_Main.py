@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QLoggingCategory
 from PyQt6.QtGui import QPixmap, QColor, QIcon, QPainter, QFont
 from PyQt6.QtWidgets import QSplashScreen
+import version
 
 print("IRDrone is starting, waiting ...", flush=True)
 
@@ -58,9 +59,15 @@ def _make_splash() -> QSplashScreen:
     painter = QPainter(pix)
     painter.setPen(QColor("white"))
     painter.setFont(QFont("Segoe UI", 23, QFont.Weight.Bold))
-    painter.drawText(pix.rect().adjusted(0, 15, 0, 0), Qt.AlignmentFlag.AlignHCenter, "IRDrone 1.6")
+    painter.drawText(
+        pix.rect().adjusted(0, 15, 0, 0), 
+        Qt.AlignmentFlag.AlignHCenter, 
+        f"IRDrone {version.__version__}")
     painter.setFont(QFont("Segoe UI", 10))
-    painter.drawText(pix.rect().adjusted(0, 0, 0, -20), Qt.AlignmentFlag.AlignCenter, "Loading, please wait ...")
+    painter.drawText(
+        pix.rect().adjusted(0, 0, 0, -20), 
+        Qt.AlignmentFlag.AlignCenter, 
+        "Loading, please wait ...")
     painter.end()
     return QSplashScreen(pix, Qt.WindowType.WindowStaysOnTopHint)
 
@@ -77,7 +84,11 @@ _splash = _make_splash()
 _splash.show()
 _app.processEvents()
 
-# -------------- IRDrone Library ------------------------------------
+
+# ----------------------------------------------------
+#     bib IRD_Interactive
+# ----------------------------------------------------  
+
 from IRD_Interactive_1 import Window_Load_TakeOff_Image, Window_create_file_structure
 from IRD_Interactive_2 import LoadVisNirImagesDialog
 from IRD_Interactive_timeline import FlightTimelineDialog
@@ -100,7 +111,7 @@ import IRD_Interactive_look as Look
 from IRD_Interactive_workdir import MissionSizeLabel, WorkingDirBar, ensure_working_dir_at_startup
 import IRD_Interactive_progress as Progress
 import mission_type as MT
-
+import IRD_Interactive_diagnostic as Diagnostic
 
 class Main_Window(QMainWindow):
 
@@ -230,7 +241,6 @@ class Main_Window(QMainWindow):
 
     def on_check_installation(self):
         """First page, "Check the installation": the self-tests, in their window."""
-        import IRD_Interactive_diagnostic as Diagnostic
         self._check_dialog = Diagnostic.check_installation(self)
 
     def _on_working_dir_changed(self, folder):

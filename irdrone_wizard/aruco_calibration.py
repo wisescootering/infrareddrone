@@ -5,21 +5,45 @@ Phase 3.4: ArUco calibration for radiometric normalization.
 Radiometric lines of the four bands (R, G, B, NIR) from the ArUco target of the synchronisation images.
 """
 
+# -----------------------------------------------------------------------------------
+# imports
+# -----------------------------------------------------------------------------------
+
 import json
 import logging
 from pathlib import Path
-from typing import Optional, Tuple, Dict
+from typing import Optional, Tuple, Dict, Any
+import copy
+import tempfile
+import shutil
+from image_io import imread
+from image_io import imwrite
+import time
+import datetime
+from fractions import Fraction
+
+import multiprocessing
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import subprocess
 
 import cv2
 import numpy as np
-import threading
-
-import config
-import radiometric_exposure
+import rawpy
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+# -----------------------------------------------------------------------------------
+# IRDrone imports
+# -----------------------------------------------------------------------------------
+import config
+from config import require_tool, rawtherapee_environment
+import radiometric_exposure
+import irdrone.process as pr
+import irdrone.utils as ut
+from registration.warp_flow import warp
 
 
 def load_zhang_calibration(camera_name: str) -> Optional[Dict]:
@@ -368,9 +392,6 @@ def load_raw_dng(path: str) -> Optional[np.ndarray]:
     Returns:
       Raw data as uint16 (H x W single-band), or None if error
     """
-    import subprocess
-    import tempfile
-    import shutil
 
     path_obj = Path(path)
     is_nir = "NIR" in str(path) or "nir" in str(path)
@@ -380,7 +401,6 @@ def load_raw_dng(path: str) -> Optional[np.ndarray]:
     # For NIR: Skip rawpy (it compresses SJCam data to ~2% of uint16 range), use RawTherapee
     if not is_nir:
         try:
-            import rawpy
             logging.debug(f"  Attempting rawpy...")
             with rawpy.imread(path) as raw:
                 data = raw.raw_image_visible.copy().astype(np.uint16)
@@ -412,7 +432,6 @@ def load_raw_dng(path: str) -> Optional[np.ndarray]:
             if result.returncode == 0:
                 tif_files = list(tmpdir_path.glob("*.tif"))
                 if tif_files:
-                    from image_io import imread
                     data = imread(str(tif_files[0]), cv2.IMREAD_UNCHANGED)
                     if data is not None and data.size > 0:
                         logging.debug(f"  ✓ RawTherapee OK: shape={data.shape}, min={data.min()}, max={data.max()}, mean={data.mean():.1f}")
@@ -423,7 +442,6 @@ def load_raw_dng(path: str) -> Optional[np.ndarray]:
     # Last resort: cv2 fallback
     try:
         logging.debug(f"  Attempting cv2.imread fallback...")
-        from image_io import imread
         data = imread(path, cv2.IMREAD_UNCHANGED)
         if data is not None and data.size > 0:
             return data.astype(np.uint16) if data.dtype != np.uint16 else data
@@ -513,7 +531,6 @@ def diagnose_dng_reading(mission_path: Path) -> Dict[str, Dict]:
       Raw data as uint16 (H x W single-band), or None if error
     """
     try:
-        import rawpy
 
         with rawpy.imread(path) as raw:
             # Get raw Bayer data as uint16
@@ -744,8 +761,6 @@ def _develop_detection_jpeg(dng_path: Path, out_dir: Path, rt_threads: Optional[
     and than the profile, and written there otherwise (Step 3.1 then reuses it). Only the developed image is
     shared, never a detection result.
     """
-    import subprocess
-    from config import require_tool, rawtherapee_environment
 
     out_file = out_dir / f"{dng_path.stem}_RawTherapee.jpg"
     profile = Path(__file__).parent.parent / "thirdparty" / "rawtherapee" / "Aruco_Detection.pp3"
@@ -777,8 +792,6 @@ def _undistort(image: np.ndarray, camera_name: str, crop: Optional[Tuple[int, in
     crop = (x, y, width, height): only that part of the undistorted image is computed and returned, with
     the same values as cropping the whole undistorted image (warp() does it).
     """
-    import irdrone.utils as ut
-    from registration.warp_flow import warp
 
     if camera_name not in _calibration_cache:
         _calibration_cache[camera_name] = ut.cameracalibration(camera=camera_name)
@@ -799,7 +812,7 @@ def _install_timers(pr):
     the linear development in the log and in phase_3_3_results.json. Nothing else changes: the wrappers
     return what the loaders return. Returns the function that puts the originals back.
     """
-    import time
+    
     original_dng, original_tif = pr.load_dng, pr.load_tif
 
     def timed(original, attribute):
@@ -818,55 +831,6 @@ def _install_timers(pr):
     return uninstall
 
 
-def _load_linear_bands_old(dng_path: Path, band: str, detail: Optional[Dict[str, float]] = None) -> Optional[np.ndarray]:
-    """
-    Linear bands of a DNG, as Step 4 gets them (irdrone.process.Image.lineardata), float32 in [0, 1]:
-    H x W x 3 (R, G, B) for the VIS, H x W for the NIR (mean of the 3 channels, as the NIR band of Step 4).
-
-    The RawTherapee proxies that this call creates next to the DNG are removed afterwards (the ones that
-    already existed are kept). Image.clean_proxy() is not used: for a NIR .dng it would delete the DNG itself.
-
-    detail, when given, receives the seconds of: meta (Image(), the DNG metadata), rawtherapee (conversion),
-    read_tif (reading its TIFF), chain (the rest of lineardata: shading, black point, display image), post.
-    """
-    import time
-    import irdrone.process as pr
-
-    proxy = Path(pr.cached_tif(str(dng_path)))
-    proxies = [proxy, Path(str(proxy).replace("_RawTherapee.tif", "_RawTherapee_linear.tif"))]
-    already_there = [p for p in proxies if p.exists()]
-    _timers.dng = _timers.tif = 0.0
-    t_start = time.perf_counter()
-    try:
-        image = pr.Image(str(dng_path))
-        t_meta = time.perf_counter()
-        linear = image.lineardata
-        t_get = time.perf_counter()
-    finally:
-        for p in proxies:
-            if p not in already_there and p.exists():
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-    if linear is None:
-        return None
-    linear = np.asarray(linear, dtype=np.float32)
-    if band == "NIR":
-        linear = linear.mean(axis=2)
-    linear = np.ascontiguousarray(linear)
-    if detail is not None:
-        t_end = time.perf_counter()
-        detail.update({
-            "meta": round(t_meta - t_start, 2),
-            "rawtherapee": round(_timers.dng - _timers.tif, 2),
-            "read_tif": round(_timers.tif, 2),
-            "chain": round((t_get - t_meta) - _timers.dng, 2),
-            "post": round(t_end - t_get, 2),
-        })
-    return linear
-
-
 def _load_linear_bands(img_multispectral_dir: Path, number: str, band: str,
                        detail: Optional[Dict[str, float]] = None) -> Optional[np.ndarray]:
     """
@@ -876,9 +840,7 @@ def _load_linear_bands(img_multispectral_dir: Path, number: str, band: str,
         VIS: H x W x 3 array (R, G, B).
         NIR: H x W array.
     """
-    import time
-    from image_io import imread
-
+    
     started = time.perf_counter()
 
     if band == "VIS":
@@ -914,14 +876,6 @@ Read and calculate VIS/NIR exposure factors from the original EXIF files.
 The VIS/NIR correspondence is taken from AerialPhotography/shoot_points.json.
 For each shoot point, the NIR image with rank 1 is selected.
 """
-
-import json
-import logging
-
-from fractions import Fraction
-from pathlib import Path
-from typing import Dict, Optional, Any
-
 
 EXIF_KEYS = (
     "ExposureTime",
@@ -1067,26 +1021,12 @@ def load_exposure_data(mission_path: Path) -> Dict[str, Dict]:
         }
 
     return exposure_results
-
-
-
-def _exposure_factor(dng_path: Path) -> Optional[float]:
-    """EXIF exposure factor (t * ISO / 100 / N^2) of a DNG, from the .exif file next to it; None if unreadable."""
-    try:
-        from spectral_balance import exif_exposure_factor
-        with open(dng_path.with_suffix(".exif"), "r", encoding="utf-8") as f:
-            exif = json.load(f)
-        return float(exif_exposure_factor(exif))
-    except Exception as e:
-        logging.warning(f"{dng_path.name}: exposure factor unavailable ({e}), image not normalised")
-        return None
-
-
+   
 def _sample_cells(
     plane: np.ndarray,
     centers: np.ndarray,
     patches=None
-) -> Optional[np.ndarray]:
+    ) -> Optional[np.ndarray]:
     """
     Mean of the (2*_SAMPLE_HALF+1)^2 neighbourhood of each center,
     on the full scale (0-65535).
@@ -1135,7 +1075,6 @@ def _measure_image(jpeg_path: Path, img_multispectral_dir: Path, band: str,
         centers: The 16 checkerboard square centers, or None if the marker
             was not detected.
     """
-    import time
 
     entry: Dict = {"file": jpeg_path.name, "detected": False}
     seconds: Dict[str, float] = {}
@@ -1149,7 +1088,6 @@ def _measure_image(jpeg_path: Path, img_multispectral_dir: Path, band: str,
         t = now
 
     #-------------------------------------------------------------
-    from image_io import imread
     bgr = imread(str(jpeg_path), cv2.IMREAD_COLOR)
     lap("jpeg_read")
     #-------------------------------------------------------------
@@ -1293,7 +1231,6 @@ def _measure_image(jpeg_path: Path, img_multispectral_dir: Path, band: str,
     return entry, gray, centers
 
 
-
 def _process_job(job, check_dir: Path, dictionary_name: str, marker_id: int,
                 pattern: np.ndarray):
     """One image of the pipeline (run in a thread): measure it and save its check image."""
@@ -1348,7 +1285,6 @@ def _save_check_image(check_dir: Path, band: str, number: str, gray: np.ndarray,
     Light blue: centers of the 16 ArUco data squares.
     Green: four gray squares and their centers.
     """
-    from image_io import imwrite
 
     picture = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
@@ -1412,73 +1348,6 @@ def _save_check_image(check_dir: Path, band: str, number: str, gray: np.ndarray,
     ))
 
 
-def compute_radiometric_lines(entries: Dict[str, Dict]) -> Tuple[Dict, Dict]:
-    """
-    Radiometric line Y = a * X + b of each band (band_0, 1, 2 = R, G, B; band_3 = NIR) from the measures of
-    _measure_image(): X is the pixel value on the full scale (0-65535) of the linear band normalised by the
-    exposure, Y the reflectance.
-
-    Per band, each image gives the mean value of its black squares and of its white squares, normalised by
-    the exposure factor to the median factor of the images of the same camera. The line is the least-squares
-    fit of the pixel values on the reflectances of the squares (the reflectance is exact, the pixel value is
-    the noisy one), then inverted. Having only two reflectances (black, white), it goes through the mean black
-    and the mean white; a third reflectance would make it a real compromise.
-
-    "disperstion" (spelling kept: it is the key of radiometric_line.json) is the standard deviation, in
-    reflectance, of the black and white values from one image to the next: a * sqrt((s_black^2 + s_white^2) / 2).
-
-    Returns (lines, reference): the lines per band and the reference exposure factor per camera.
-    """
-    import config
-
-    cameras = {
-        "VIS": ((0, 1, 2), config.ARUCO_BLACK_REFLECTANCE_VIS, config.ARUCO_WHITE_REFLECTANCE_VIS),
-        "NIR": ((3,), config.ARUCO_BLACK_REFLECTANCE_NIR, config.ARUCO_WHITE_REFLECTANCE_NIR),
-    }
-    lines: Dict[str, Dict] = {}
-    reference: Dict[str, Optional[float]] = {}
-    for camera, (band_indexes, ref_black, ref_white) in cameras.items():
-        usable = [e for key, e in entries.items() if key.startswith(camera + "_") and e.get("bands")]
-        factors = [e["exposure_factor"] for e in usable if e.get("exposure_factor")]
-        reference[camera] = float(np.median(factors)) if factors else None
-        for band_idx in band_indexes:
-            name = f"band_{band_idx}"
-            blacks, whites, saturated = [], [], 0
-            for e in usable:
-                measure = e["bands"].get(name)
-                if not measure:
-                    continue
-                factor = e.get("exposure_factor")
-                gain = reference[camera] / factor if (reference[camera] and factor) else 1.0
-                blacks.append(measure["black_mean"] * gain)
-                whites.append(measure["white_mean"] * gain)
-                saturated += int(measure["white_max"] >= _SATURATION * _FULL_SCALE)
-            if not blacks:
-                logging.warning(f"{name}: no valid measurement")
-                lines[name] = {"error": "No data"}
-                continue
-            x_black, x_white = float(np.mean(blacks)), float(np.mean(whites))
-            if x_white - x_black < 1.0:
-                logging.error(f"{name}: white and black too close, cannot compute the line")
-                lines[name] = {"error": "White/black too close"}
-                continue
-            reflectances = np.tile([ref_black, ref_white], len(blacks))
-            pixels = np.column_stack([blacks, whites]).ravel()
-            slope, offset = np.polyfit(reflectances, pixels, 1)          # pixel = slope * reflectance + offset
-            a, b = 1.0 / slope, -offset / slope                          # reflectance = a * pixel + b
-            dispersion = a * np.sqrt((np.std(blacks) ** 2 + np.std(whites) ** 2) / 2)
-            lines[name] = {
-                "success": True,
-                "a": float(a), "b": float(b), "disperstion": float(dispersion),
-                "x_black": x_black, "x_white": x_white,
-                "ref_black": float(ref_black), "ref_white": float(ref_white),
-                "num_samples": len(blacks),
-                "saturated_white_images": saturated,
-            }
-            logging.info(f"{name}: Y = {a:.8f}*X + {b:.4f}, disperstion={dispersion:.4f} "
-                         f"({len(blacks)} images, {saturated} with saturated white)")
-    return lines, reference
-
 
 def simulate_gray_pixel_samples(
         entries: Dict[str, Dict],
@@ -1493,42 +1362,34 @@ def simulate_gray_pixel_samples(
     The original pixel_samples_results dictionary is not modified.
     """
 
-    import copy
-
     simulated_samples = copy.deepcopy(pixel_samples_results)
 
-    rng = np.random.default_rng(config.SIMULATION_RANDOM_SEED)
+    # valeurs pour la calibration radiométrique SIMULEE   
+    bias = 0.02  # Standard deviation of the simulated radiometric noise. Bias added to the simulated radiometric calibration
+    noise_std = 0.01   # Standard deviation of the simulated radiometric noise
+    simulation_random_seed = 42  # Random seed for reproducibility of the simulated radiometric calibration
 
-    cameras = {
-        "VIS": {
-            "black": config.ARUCO_BLACK_REFLECTANCE_VIS,
-            "white": config.ARUCO_WHITE_REFLECTANCE_VIS,
-            "gray_1": config.ARUCO_GRAY_1_REFLECTANCE_VIS,
-            "gray_2": config.ARUCO_GRAY_2_REFLECTANCE_VIS,
-            "gray_3": config.ARUCO_GRAY_3_REFLECTANCE_VIS,
-            "gray_4": config.ARUCO_GRAY_4_REFLECTANCE_VIS,
-        },
-        "NIR": {
-            "black": config.ARUCO_BLACK_REFLECTANCE_NIR,
-            "white": config.ARUCO_WHITE_REFLECTANCE_NIR,
-            "gray_1": config.ARUCO_GRAY_1_REFLECTANCE_NIR,
-            "gray_2": config.ARUCO_GRAY_2_REFLECTANCE_NIR,
-            "gray_3": config.ARUCO_GRAY_3_REFLECTANCE_NIR,
-            "gray_4": config.ARUCO_GRAY_4_REFLECTANCE_NIR,
-        },
+    rng = np.random.default_rng(simulation_random_seed)
+
+    camera_bands = {
+        "VIS": (0, 1, 2),
+        "NIR": (3,),
     }
 
-    bias = config.SIMULATION_BIAS
-    noise_std = config.SIMULATION_NOISE_STD
+    gray_levels = {
+        "gray_1": 1,
+        "gray_2": 2,
+        "gray_3": 3,
+        "gray_4": 4,
+    }
+
 
     for key, bands in simulated_samples.items():
 
         camera = key.split("_")[0]
 
-        if camera not in cameras:
+        if camera not in camera_bands:
             continue
-
-        references = cameras[camera]
 
         measurements = entries.get(key, {}).get("bands", {})
 
@@ -1539,11 +1400,16 @@ def simulate_gray_pixel_samples(
             if not measure:
                 continue
 
+            band_idx = int(name.split("_")[1])
+
+            if band_idx not in camera_bands[camera]:
+                continue
+
+            ref_black = config.ARUCO_REFLECTANCE[5][band_idx]
+            ref_white = config.ARUCO_REFLECTANCE[0][band_idx]
+
             black_dn = float(measure["black_mean"])
             white_dn = float(measure["white_mean"])
-
-            ref_black = references["black"]
-            ref_white = references["white"]
 
             if white_dn <= black_dn or ref_white <= ref_black:
                 logging.warning(
@@ -1551,14 +1417,14 @@ def simulate_gray_pixel_samples(
                 )
                 continue
 
-            for gray_name in ("gray_1", "gray_2", "gray_3", "gray_4"):
+            for gray_name, level in gray_levels.items():
 
                 gray_sample = samples.get(gray_name)
 
                 if not gray_sample or "pixels" not in gray_sample:
                     continue
 
-                gray_ref = references[gray_name]
+                gray_ref = config.ARUCO_REFLECTANCE[level][band_idx]
 
                 # Add systematic bias and independent random noise
                 # in the reflectance domain.
@@ -1601,55 +1467,55 @@ def simulate_gray_pixel_samples(
     return simulated_samples
 
 
-def compute_simulated_radiometric_lines(
-        entries: Dict[str, Dict],
-        pixel_samples_results: Dict[str, Dict]
+def compute_radiometric_lines(
+    entries: Dict[str, Dict],
+    pixel_samples_results: Dict[str, Dict],
+    exposure_data: Dict[str, Dict]
     ) -> Tuple[Dict, Dict]:
     """
-    Simulated radiometric lines using six reflectance levels.
+    Compute radiometric calibration lines using six reflectance levels.
 
-    The four gray-square measurements are provisional: the gray squares
-    do not yet exist on the calibration target. Their measured pixel values
-    are therefore only used to test the complete processing pipeline.
+    For each spectral band, a linear regression is performed using
+    black, four gray levels and white measurements.
 
-    DN = c * reflectance + d
-    reflectance = a * DN + b
+    Regression model:
+        DN = c * reflectance + d
 
-    Returns (lines, reference) with the same general structure as
-    compute_radiometric_lines().
+    Inverse calibration model:
+        reflectance = a * DN + b
+
+    All DN measurements are normalized using the mission exposure
+    reference factors.
+
+    Reflectance values are retrieved independently for each band
+    from config.ARUCO_REFLECTANCE.
+
+    Parameters:
+        entries: ArUco measurements for all calibration images.
+        pixel_samples_results: Pixel samples for the four gray levels.
+        exposure_data: Exposure metadata for the entire mission.
+
+    Returns:
+        lines: Calibration coefficients and diagnostic information
+               for each spectral band.
+        reference: Mission exposure reference factors for VIS and NIR.
     """
 
     cameras = {
-        "VIS": (
-            (0, 1, 2),
-            [
-                config.ARUCO_BLACK_REFLECTANCE_VIS,
-                config.ARUCO_GRAY_4_REFLECTANCE_VIS,
-                config.ARUCO_GRAY_3_REFLECTANCE_VIS,
-                config.ARUCO_GRAY_2_REFLECTANCE_VIS,
-                config.ARUCO_GRAY_1_REFLECTANCE_VIS,
-                config.ARUCO_WHITE_REFLECTANCE_VIS,
-            ]
-        ),
-        "NIR": (
-            (3,),
-            [
-                config.ARUCO_BLACK_REFLECTANCE_NIR,
-                config.ARUCO_GRAY_4_REFLECTANCE_NIR,
-                config.ARUCO_GRAY_3_REFLECTANCE_NIR,
-                config.ARUCO_GRAY_2_REFLECTANCE_NIR,
-                config.ARUCO_GRAY_1_REFLECTANCE_NIR,
-                config.ARUCO_WHITE_REFLECTANCE_NIR,
-            ]
-        ),
+        "VIS": (0, 1, 2),
+        "NIR": (3,),
     }
+
+    # Reflectance levels in regression order:
+    # black, gray_4, gray_3, gray_2, gray_1, white.
+    reflectance_levels = (5, 4, 3, 2, 1, 0)
 
     gray_names = ("gray_4", "gray_3", "gray_2", "gray_1")
 
     lines: Dict[str, Dict] = {}
-    reference: Dict[str, Optional[float]] = {}
+    reference = radiometric_exposure.compute_exposure_references(exposure_data)
 
-    for camera, (band_indexes, reflectances) in cameras.items():
+    for camera, band_indexes in cameras.items():
 
         usable = [
             (key, e)
@@ -1657,17 +1523,15 @@ def compute_simulated_radiometric_lines(
             if key.startswith(camera + "_") and e.get("bands")
         ]
 
-        factors = [
-            e["exposure_factor"]
-            for key, e in usable
-            if e.get("exposure_factor")
-        ]
-
-        reference[camera] = float(np.median(factors)) if factors else None
-
         for band_idx in band_indexes:
 
             name = f"band_{band_idx}"
+
+            # Get the six reflectance values for this specific band.
+            reflectances = [
+                config.ARUCO_REFLECTANCE[level][band_idx]
+                for level in reflectance_levels
+            ]
 
             pixels = []
             black_values = []
@@ -1732,10 +1596,6 @@ def compute_simulated_radiometric_lines(
                 lines[name] = {"error": "No data"}
                 continue
 
-            if num_images < 1:
-                lines[name] = {"error": "No valid image"}
-                continue
-
             reflectance_values = np.tile(reflectances, num_images)
             pixel_values = np.asarray(pixels, dtype=np.float64)
 
@@ -1783,8 +1643,7 @@ def compute_simulated_radiometric_lines(
     return lines, reference
 
 
-
-def plot_simulated_radiometric_lines(
+def plot_radiometric_lines(
         entries: Dict[str, Dict],
         pixel_samples_results: Dict[str, Dict],
         lines: Dict[str, Dict],
@@ -1792,40 +1651,31 @@ def plot_simulated_radiometric_lines(
         output_path: Path
     ) -> None:
     """
-    Plot simulated radiometric calibration lines for the four bands.
+    Plot radiometric calibration lines for the four bands.
 
     Individual gray pixels are displayed, while gray-square means
     are highlighted because they are used for the regression.
     All pixel values are exposure-normalized.
     """
 
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
     cameras = {
-        "band_0": ("VIS", config.ARUCO_BLACK_REFLECTANCE_VIS,
-                   config.ARUCO_WHITE_REFLECTANCE_VIS),
-        "band_1": ("VIS", config.ARUCO_BLACK_REFLECTANCE_VIS,
-                   config.ARUCO_WHITE_REFLECTANCE_VIS),
-        "band_2": ("VIS", config.ARUCO_BLACK_REFLECTANCE_VIS,
-                   config.ARUCO_WHITE_REFLECTANCE_VIS),
-        "band_3": ("NIR", config.ARUCO_BLACK_REFLECTANCE_NIR,
-                   config.ARUCO_WHITE_REFLECTANCE_NIR),
+        "band_0": "VIS",
+        "band_1": "VIS",
+        "band_2": "VIS",
+        "band_3": "NIR",
     }
 
     gray_levels = {
-        "gray_4": ("Gray 4", config.ARUCO_GRAY_4_REFLECTANCE_VIS, "0.35"),
-        "gray_3": ("Gray 3", config.ARUCO_GRAY_3_REFLECTANCE_VIS, "0.50"),
-        "gray_2": ("Gray 2", config.ARUCO_GRAY_2_REFLECTANCE_VIS, "0.65"),
-        "gray_1": ("Gray 1", config.ARUCO_GRAY_1_REFLECTANCE_VIS, "0.80"),
+        "gray_4": ("Gray 4", 4, "0.35"),
+        "gray_3": ("Gray 3", 3, "0.50"),
+        "gray_2": ("Gray 2", 2, "0.65"),
+        "gray_1": ("Gray 1", 1, "0.80"),
     }
 
     fig, axes = plt.subplots(2, 2, figsize=(13, 10))
     axes = axes.ravel()
 
-    for ax, (name, (camera, ref_black, ref_white)) in zip(
-            axes, cameras.items()):
+    for ax, (name, camera) in zip(axes, cameras.items()):
 
         result = lines.get(name, {})
 
@@ -1835,27 +1685,16 @@ def plot_simulated_radiometric_lines(
 
         factor_reference = reference.get(camera)
 
+        band_idx = int(name.split("_")[1])
+
+        # Get the black and white reflectances for this specific band.
+        ref_black = config.ARUCO_REFLECTANCE[5][band_idx]
+        ref_white = config.ARUCO_REFLECTANCE[0][band_idx]
+
+        # Get the gray reflectances for this specific band.
         gray_reflectances = {
-            "gray_4": (
-                config.ARUCO_GRAY_4_REFLECTANCE_VIS
-                if camera == "VIS"
-                else config.ARUCO_GRAY_4_REFLECTANCE_NIR
-            ),
-            "gray_3": (
-                config.ARUCO_GRAY_3_REFLECTANCE_VIS
-                if camera == "VIS"
-                else config.ARUCO_GRAY_3_REFLECTANCE_NIR
-            ),
-            "gray_2": (
-                config.ARUCO_GRAY_2_REFLECTANCE_VIS
-                if camera == "VIS"
-                else config.ARUCO_GRAY_2_REFLECTANCE_NIR
-            ),
-            "gray_1": (
-                config.ARUCO_GRAY_1_REFLECTANCE_VIS
-                if camera == "VIS"
-                else config.ARUCO_GRAY_1_REFLECTANCE_NIR
-            ),
+            gray_name: config.ARUCO_REFLECTANCE[level][band_idx]
+            for gray_name, (_, level, _) in gray_levels.items()
         }
 
         # Black and white measurements.
@@ -1892,8 +1731,9 @@ def plot_simulated_radiometric_lines(
             )
 
             # Individual gray pixels and their means.
-            for gray_name, gray_ref in gray_reflectances.items():
+            for gray_name, (_, _, color) in gray_levels.items():
 
+                gray_ref = gray_reflectances[gray_name]
                 gray_sample = samples.get(gray_name)
 
                 if not gray_sample or "pixels" not in gray_sample:
@@ -1902,13 +1742,6 @@ def plot_simulated_radiometric_lines(
                 pixel_values = np.asarray(
                     gray_sample["pixels"], dtype=np.float64
                 ).ravel() * gain
-
-                color = {
-                    "gray_4": "0.35",
-                    "gray_3": "0.50",
-                    "gray_2": "0.65",
-                    "gray_1": "0.80",
-                }[gray_name]
 
                 ax.scatter(
                     pixel_values,
@@ -1943,14 +1776,13 @@ def plot_simulated_radiometric_lines(
             "band_2": "blue",
             "band_3": "black",
         }
-        
+
         ax.plot(
             x_line, y_line,
-            color=band_colors[name], 
+            color=band_colors[name],
             linewidth=1.8,
             label="Linear regression"
         )
-
 
         ax.text(
             0.02, 0.97,
@@ -1964,7 +1796,6 @@ def plot_simulated_radiometric_lines(
             color="black",
             fontsize=9
         )
-
 
         band_labels = {
             "band_0": ("RED", "red", "bold"),
@@ -1990,6 +1821,7 @@ def plot_simulated_radiometric_lines(
             color="black",
             fontsize=9
         )
+
         ax.set_xlim(0, 65535)
         ax.set_ylim(0, 1.0)
 
@@ -1999,7 +1831,7 @@ def plot_simulated_radiometric_lines(
         ax.legend(fontsize=8)
 
     fig.suptitle(
-        "Simulated radiometric calibration",
+        "Radiometric calibration",
         fontsize=14
     )
     fig.tight_layout()
@@ -2010,6 +1842,7 @@ def plot_simulated_radiometric_lines(
 
     logging.info(f"Radiometric calibration plot saved: {output_path}")
 
+
 def save_radiometric_results(mission_path: Path, entries: Dict[str, Dict], lines: Dict, reference: Dict,
                              settings: Dict) -> bool:
     """
@@ -2018,7 +1851,7 @@ def save_radiometric_results(mission_path: Path, entries: Dict[str, Dict], lines
       phase_3_4_results.json  the detail: the measure of every image
     """
     try:
-        import datetime
+    
         output_dir = mission_path / "Radiometric_Calibration" / "aruco_calibration_results"
         output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.datetime.now().isoformat()
@@ -2045,27 +1878,34 @@ def save_radiometric_results(mission_path: Path, entries: Dict[str, Dict], lines
         return False
 
 
-def run_phase_3_4_pipeline(mission_path: Path, progress_callback=None) -> Optional[Dict]:
+def run_radiometric_calibration(mission_path: Path, progress_callback=None) -> Optional[Dict]:
     """
-    Phase 3.4: radiometric lines of the four bands from the ArUco target of the synchronisation images
-    (see the header of this section for the principle).
+    Phase 3.4: compute radiometric calibration lines for the four spectral
+    bands using the ArUco target detected in the synchronization images.
 
-    For each VIS and NIR image of the synchronisation window (flight_timeline.json, "confirmed"), several
-    images at once: detection of the marker in the undistorted gray image (the development of Step 3.1 is
-    reused), check image in Synchro/radiometric_check, measure of its 16 squares in the linear bands; then the
-    lines are computed over all the images.
+    For each VIS and NIR image in the synchronization window
+    (flight_timeline.json, "confirmed"), the pipeline detects the marker
+    in the undistorted grayscale image, measures its 16 checkerboard
+    squares in the corresponding linear TIFF bands, and computes the
+    radiometric calibration lines from all valid measurements.
+
+    Gray-level measurements can be either simulated from the measured
+    black and white squares or taken directly from the calibration target,
+    depending on RADIOMETRIC_CALIBRATION_MODE.
 
     Parameters:
-      mission_path: Path to mission
-      progress_callback: Optional function(message, percent) for progress updates
+        mission_path: Path to the mission directory.
+        progress_callback: Optional function(message, percent) for
+                           progress updates.
 
     Returns:
-      Dict with "images" (the measure of every image), "radiometric_lines" and "exposure_reference_factor",
-      or None if no image could be measured.
+        Dictionary containing:
+            "images": measurements for each processed image,
+            "radiometric_lines": calibration coefficients,
+            "exposure_reference_factor": mission exposure references.
+
+        Returns None if no image could be measured or an error occurs.
     """
-    import multiprocessing
-    import time
-    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     mission_path = Path(mission_path)
 
@@ -2073,44 +1913,47 @@ def run_phase_3_4_pipeline(mission_path: Path, progress_callback=None) -> Option
         if progress_callback:
             progress_callback(msg, pct)
         logging.info(msg)
-    
-    exposure_data = radiometric_exposure.load_exposure_data(mission_path)
-
-    exposure_data_path = (
-        mission_path
-        / "Radiometric_Calibration"
-        / "aruco_calibration_results"
-        / "exposure_data.json"
-    )
-
-    exposure_data_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(exposure_data_path, "w", encoding="utf-8") as f:
-        json.dump(exposure_data, f, indent=2, ensure_ascii=False)
-
-    logging.info(f"Exposure data saved: {exposure_data_path}")
 
     previous_threads = None
     threads_set = False
     uninstall_timers = None
-    pr = None
-    try:
-        import config
-        import irdrone.process as pr
 
+    try:
         started = time.perf_counter()
+
         progress("=" * 60)
         progress("Phase 3.4 Radiometric lines (ArUco target)")
         progress(f"Mission: {mission_path.name}")
         progress("=" * 60)
 
-        # Prepare paths for radiometric calibration
+        # Load and save exposure data for the entire mission.
+        exposure_data = radiometric_exposure.load_exposure_data(mission_path)
 
-        radiometric_dir = mission_path / "Radiometric_Calibration"/"ImgIRdrone"
+        exposure_data_path = (
+            mission_path
+            / "Radiometric_Calibration"
+            / "aruco_calibration_results"
+            / "exposure_data.json"
+        )
+        exposure_data_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with open(exposure_data_path, "w", encoding="utf-8") as f:
+            json.dump(exposure_data, f, indent=2, ensure_ascii=False)
+
+        logging.info(f"Exposure data saved: {exposure_data_path}")
+
+        # Prepare paths for radiometric calibration.
+        radiometric_dir = (
+            mission_path / "Radiometric_Calibration" / "ImgIRdrone"
+        )
         shoot_points_path = radiometric_dir / "shoot_points.json"
         img_multispectral_dir = radiometric_dir / "imgMultispectral"
 
-        check_dir = mission_path / "Radiometric_Calibration" / "radiometric_check"
+        check_dir = (
+            mission_path
+            / "Radiometric_Calibration"
+            / "radiometric_check"
+        )
         check_dir.mkdir(parents=True, exist_ok=True)
 
         if not shoot_points_path.exists():
@@ -2122,13 +1965,18 @@ def run_phase_3_4_pipeline(mission_path: Path, progress_callback=None) -> Option
 
         shoot_points = shoot_points_data.get("shoot_points", [])
 
+        # Configure the radiometric ArUco target.
         marker_id = int(config.ARUCO_RADIOMETRIC_MARKER_ID)
         dictionary_name = str(config.ARUCO_RADIOMETRIC_DICTIONARY)
         pattern = _marker_cell_pattern(dictionary_name, marker_id)
 
-        progress(f"Target: ArUco {dictionary_name} ID {marker_id} ({int(pattern.sum())} white and "
-                f"{int((~pattern).sum())} black squares)")
+        progress(
+            f"Target: ArUco {dictionary_name} ID {marker_id} "
+            f"({int(pattern.sum())} white and "
+            f"{int((~pattern).sum())} black squares)"
+        )
 
+        # Build the list of VIS/NIR image processing jobs.
         jobs = []
 
         for shoot_point in shoot_points:
@@ -2149,128 +1997,184 @@ def run_phase_3_4_pipeline(mission_path: Path, progress_callback=None) -> Option
                 continue
 
             pair_exposure = exposure_data.get(number, {})
-
             vis_exposure = pair_exposure.get("VIS", {}).get("ExposureFactor")
             nir_exposure = pair_exposure.get("NIR", {}).get("ExposureFactor")
 
-            jobs.append(("VIS", number, vis_jpeg, img_multispectral_dir, vis_exposure))
-            jobs.append(("NIR", number, nir_jpeg, img_multispectral_dir, nir_exposure))
+            jobs.append(
+                ("VIS", number, vis_jpeg, img_multispectral_dir, vis_exposure)
+            )
+            jobs.append(
+                ("NIR", number, nir_jpeg, img_multispectral_dir, nir_exposure)
+            )
 
         if not jobs:
             progress("❌ No valid shoot point found")
             return None
 
-        # Several images at once: a RawTherapee conversion is a separate process, the rest releases the GIL.
-        # The conversions share the physical cores; each image takes about 1 GB of memory (hence the cap).
+        # Configure parallel processing and RawTherapee threads.
         cpu = max(1, multiprocessing.cpu_count())
         workers = max(1, min(len(jobs), _MAX_WORKERS, cpu // 2))
         rt_threads = max(1, (cpu // 2) // workers)
-        progress(f"{len(jobs)} images, {workers} at a time, {rt_threads} RawTherapee thread(s) each")
-        previous_threads = pr.rawtherapee_threads       # used by the linear development of Step 4's loader
+
+        progress(
+            f"{len(jobs)} images, {workers} at a time, "
+            f"{rt_threads} RawTherapee thread(s) each"
+        )
+
+        previous_threads = pr.rawtherapee_threads
         pr.rawtherapee_threads = rt_threads
         threads_set = True
+
         uninstall_timers = _install_timers(pr)
 
+        # Process all images in parallel.
         entries: Dict[str, Dict] = {}
         results: Dict[int, Dict] = {}
+        pixel_samples_results = {}
+
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            # The longest images (NIR) first: those that start last leave the other cores idle at the end
-            order = sorted(range(len(jobs)), key=lambda i: jobs[i][0] != "NIR")
-            futures = {pool.submit(_process_job, jobs[index], check_dir, dictionary_name, marker_id,
-                       pattern): index for index in order}
-            pixel_samples_results = {}
+
+            # Process NIR images first to reduce idle CPU time at the end.
+            order = sorted(
+                range(len(jobs)),
+                key=lambda i: jobs[i][0] != "NIR"
+            )
+
+            futures = {
+                pool.submit(
+                    _process_job,
+                    jobs[index],
+                    check_dir,
+                    dictionary_name,
+                    marker_id,
+                    pattern
+                ): index
+                for index in order
+            }
+
             for done, future in enumerate(as_completed(futures), start=1):
                 index = futures[future]
                 band, number = jobs[index][0], jobs[index][1]
+
                 entry, pixel_samples = future.result()
+
                 results[index] = entry
-                pixel_samples_results[f"{band}_{number}"] = pixel_samples   
-                progress(f"Radiometric detection: {band} {number} ({done}/{len(jobs)})", int(5 + 85 * done / len(jobs)))
-                if results[index].get("error"):
-                    progress(f"⚠ {band} {number}: {results[index]['error']}")
-        for index, (band, number, _dng, _camera, _exposure) in enumerate(jobs):       # in the order of the images
+                pixel_samples_results[f"{band}_{number}"] = pixel_samples
+
+                progress(
+                    f"Radiometric detection: {band} {number} "
+                    f"({done}/{len(jobs)})",
+                    int(5 + 85 * done / len(jobs))
+                )
+
+                if entry.get("error"):
+                    progress(f"⚠ {band} {number}: {entry['error']}")
+
+        # Restore the original job order.
+        for index, (band, number, _jpeg, _camera, _exposure) in enumerate(jobs):
             entries[f"{band}_{number}"] = results[index]
 
-        measured = sum(1 for e in entries.values() if e.get("bands"))
+        measured = sum(
+            1 for entry in entries.values() if entry.get("bands")
+        )
+
         if measured == 0:
             progress("❌ The target could not be measured on any image")
             return None
-        progress(f"✓ Target measured on {measured} of {len(jobs)} images", 92)
+
+        progress(
+            f"✓ Target measured on {measured} of {len(jobs)} images",
+            92
+        )
+
+        # Compute mean processing times by camera.
         mean_seconds = {}
+
         for band in ("VIS", "NIR"):
             stages = {}
-            for key, e in entries.items():
+
+            for key, entry in entries.items():
                 if key.startswith(band + "_"):
-                    for name, value in e.get("seconds", {}).items():
+                    for name, value in entry.get("seconds", {}).items():
                         stages.setdefault(name, []).append(value)
-            mean = {name: round(float(np.mean(v)), 1) for name, v in stages.items() if np.mean(v) >= 0.05}
+
+            mean = {
+                name: round(float(np.mean(values)), 1)
+                for name, values in stages.items()
+                if np.mean(values) >= 0.05
+            }
+
             if mean:
                 mean_seconds[band] = mean
-                progress(f"Mean seconds per {band} image: " + ", ".join(f"{k} {v}" for k, v in mean.items()))
+                progress(
+                    f"Mean seconds per {band} image: "
+                    + ", ".join(f"{key} {value}" for key, value in mean.items())
+                )
 
-        lines, reference = compute_radiometric_lines(entries)
+        # Select the radiometric calibration mode.
+        mode = config.RADIOMETRIC_CALIBRATION_MODE
 
-        # Temporary simulation using six reflectance levels.
-        print("\n--- SIMULATED RADIOMETRIC LINES ---", flush=True)
+        if mode not in ("simulated", "real"):
+            raise ValueError(
+                f"Invalid radiometric calibration mode: {mode!r}. "
+                "Allowed values are 'simulated' or 'real'."
+            )
 
-        simulation_started = time.perf_counter()
+        progress(f"Radiometric calibration mode: {mode.upper()}")
 
-        simulated_pixel_samples = simulate_gray_pixel_samples(
-            entries, pixel_samples_results
-        )
+        # Prepare gray pixel samples according to the selected mode.
+        if mode == "simulated":
+            pixel_samples = simulate_gray_pixel_samples(
+                entries,
+                pixel_samples_results
+            )
+        else:
+            pixel_samples = pixel_samples_results
 
-        simulated_lines, simulated_reference = compute_simulated_radiometric_lines(
-            entries, simulated_pixel_samples
-        )
-
-        simulation_elapsed = time.perf_counter() - simulation_started
-        print(f"Simulation computation time: {simulation_elapsed:.4f} s", flush=True)
-
-        print(f"Reference exposure factors: {simulated_reference}", flush=True)
-
-        print(f"Number of simulated lines: {len(simulated_lines)}", flush=True)
-
-        plot_simulated_radiometric_lines(
+        # Compute the four radiometric calibration lines.
+        lines, reference = compute_radiometric_lines(
             entries,
-            simulated_pixel_samples,
-            simulated_lines,
-            simulated_reference,
-            mission_path / "Radiometric_Calibration" /
-            "aruco_calibration_results" / "radiometric_lines.png"
+            pixel_samples,
+            exposure_data
         )
 
-        for name, result in simulated_lines.items():
-            if result.get("success"):
-                print(
-                    f"SIMULATED {name}: "
-                    f"a={result['a']:.8f}, b={result['b']:.4f}, "
-                    f"dispersion={result['disperstion']:.4f}, "
-                    f"images={result['num_samples']}, "
-                    f"points={result['num_points']}",
-                    flush=True
-                )
-            else:
-                print(
-                    f"SIMULATED {name}: ERROR - "
-                    f"{result.get('error', 'Unknown error')}",
-                    flush=True
-                )
+        # Plot the radiometric calibration results.
+        plot_radiometric_lines(
+            entries,
+            pixel_samples,
+            lines,
+            reference,
+            mission_path
+            / "Radiometric_Calibration"
+            / "aruco_calibration_results"
+            / "radiometric_lines.png"
+        )
 
-        print("--- END SIMULATION ---\n", flush=True)
-
-
+        # Report saturated white measurements.
         for name, line in lines.items():
             if line.get("saturated_white_images"):
-                progress(f"⚠ {name}: white squares saturated on {line['saturated_white_images']} image(s)")
+                progress(
+                    f"⚠ {name}: white squares saturated on "
+                    f"{line['saturated_white_images']} image(s)"
+                )
+
+        # Prepare processing settings.
         settings = {
-            "marker_dictionary": dictionary_name, "marker_id": marker_id,
-            "vis_camera": config.VIS_CAMERA, "nir_camera": config.NIR_CAMERA,
-            "shoot_points": [entry["file"] for entry in entries.values()],
+            "marker_dictionary": dictionary_name,
+            "marker_id": marker_id,
+            "vis_camera": config.VIS_CAMERA,
+            "nir_camera": config.NIR_CAMERA,
+            "shoot_points": [
+                entry["file"] for entry in entries.values()
+            ],
             "square_sample": f"{2 * _SAMPLE_HALF + 1}x{2 * _SAMPLE_HALF + 1} pixels",
-            "workers": workers, "rawtherapee_threads": rt_threads,
+            "workers": workers,
+            "rawtherapee_threads": rt_threads,
             "seconds": round(time.perf_counter() - started, 1),
             "mean_seconds": mean_seconds,
         }
+
+        # Save the original measured pixel samples.
         pixel_samples_path = (
             mission_path
             / "Radiometric_Calibration"
@@ -2281,25 +2185,45 @@ def run_phase_3_4_pipeline(mission_path: Path, progress_callback=None) -> Option
         pixel_samples_path.parent.mkdir(parents=True, exist_ok=True)
 
         with open(pixel_samples_path, "w", encoding="utf-8") as f:
-            json.dump(pixel_samples_results, f, indent=2, ensure_ascii=False)
+            json.dump(
+                pixel_samples_results,
+                f,
+                indent=2,
+                ensure_ascii=False
+            )
 
         progress(f"Pixel samples saved: {pixel_samples_path}")
 
-
-        save_radiometric_results(mission_path, entries, lines, reference, settings)
+        # Save radiometric calibration results.
+        save_radiometric_results(
+            mission_path,
+            entries,
+            lines,
+            reference,
+            settings
+        )
 
         progress("=" * 60)
-        progress(f"✓ Phase 3.4 Pipeline Complete ({settings['seconds']} s)")
+        progress(
+            f"✓ Phase 3.4 Pipeline Complete ({settings['seconds']} s)"
+        )
         progress("=" * 60, 100)
-        return {"images": entries, "radiometric_lines": lines, "exposure_reference_factor": reference}
+
+        return {
+            "images": entries,
+            "radiometric_lines": lines,
+            "exposure_reference_factor": reference
+        }
 
     except Exception as e:
         progress(f"❌ Pipeline error: {e}")
         logging.error("Pipeline error details:", exc_info=True)
         return None
+
     finally:
         if uninstall_timers:
             uninstall_timers()
+
         if threads_set:
             pr.rawtherapee_threads = previous_threads
 

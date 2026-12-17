@@ -1,0 +1,17 @@
+{
+    "mission_path": "C:\\Air-Mission\\FLY-20220125-1159-Blassac_radiometric_v07",
+    "shoot_points": ["0134","0250"],
+    
+    "input_folders": {
+        "Original": "ImgIRdrone/imgMultispectral",
+        "Radiometric": "ImgIRdrone/img_Radiometric_Multispectral"
+    },
+    "output_folder": "Radiometric_Calibration/histogram_config.json",
+    "histogram_bins": 65536,
+    "pixel_min": 0,
+    "pixel_max": 65535,
+    "histogram_y_min": 1,
+    "histogram_y_max": 1800,
+    "display_bin_width": 256,
+    "logarithmic": false
+}

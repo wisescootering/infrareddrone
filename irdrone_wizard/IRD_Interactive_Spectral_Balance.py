@@ -26,11 +26,17 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
+import cv2
+
 from PyQt6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThread, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QDoubleSpinBox, QFrame, QHBoxLayout,
                              QLabel, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
                              QStackedWidget, QVBoxLayout, QWidget)
+
+# ----------------------------------------------------
+#     bib IRD_Interactive
+# ----------------------------------------------------  
 
 sys.path.append(str(Path(__file__).resolve().parent))
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -39,6 +45,8 @@ import IRD_Interactive_review as Rv  # noqa: E402
 import shoot_review as R  # noqa: E402
 import spectral_balance as SB  # noqa: E402
 import IRD_Interactive_look as Look  # noqa: E402
+import IRD_Interactive_ODM as ODM
+import IRD_Interactive_help as Help
 from IRD_Interactive_look import (CURSOR, DIALOG_STYLE, MESSAGE_STYLE, MUTED, PRIMARY_STYLE,  # noqa: E402
                                   PROGRESS_STYLE, SECONDARY_STYLE, SUBTITLE_STYLE, SURVEY, bgr_to_qimage,
                                   fit_to_screen, step_window_title)
@@ -95,7 +103,7 @@ class LoadJob(QRunnable):
         self.signals = _LoadSignals()
 
     def run(self):
-        import cv2
+        
         try:
             bands = SB.read_bands(SB.source_paths(self.mission, self.number))
             small = SB.stats_copy(bands)
@@ -620,7 +628,6 @@ def balance_points(mission: Path) -> List[R.ReviewPoint]:
     every image with four bands when the selection cannot be computed."""
     quartets = set(SB.quartet_numbers(mission))
     try:
-        import IRD_Interactive_ODM as ODM
         planned = ODM.planned_mapping_numbers(mission) & quartets
     except Exception as e:
         print(f"Spectral balance: selection of the map unknown ({e})")
@@ -764,7 +771,6 @@ class SpectralBalanceDialog(QDialog):
         foot.addWidget(self.btn_close)
         outer.addLayout(foot)
 
-        import IRD_Interactive_help as Help
         self.btn_close.setToolTip("Close; the settings are saved (the map uses them).")
         self.btn_help.setToolTip("← → previous / next image\nN next image to validate\nV validate\n"
                                  "1-3 swipe, blink, side by side\n4 map\nwheel zoom · double-click fit")
@@ -1038,7 +1044,12 @@ class SpectralBalanceDialog(QDialog):
         data = self._cache.get(self.current().number) if self.current() is not None else None
         if self.layer == "nir" and self.balance().nir_auto:
             if data:
-                nir = SB.effective(self.balance(), data["small"]).layer("nir")
+                small = data["small"]
+                if getattr(self, "_use_exif_compensation", False):
+                    small, _ = SB.normalize_by_exif_per_band(
+                        self.mission, self.current().number, small
+                    )
+                nir = SB.effective(self.balance(), small).layer("nir")
                 self.rows["exposure"].set_value(nir.exposure)
                 self.rows["gamma"].set_value(nir.gamma)
                 self.auto_text.setText(f"Computed on this image: exposure {nir.exposure:+.2f} EV, "
@@ -1056,7 +1067,12 @@ class SpectralBalanceDialog(QDialog):
         data = self._cache.get(self.current().number) if self.current() is not None else None
         if not data:
             return None
-        balance = SB.effective(self.balance(), data["small"])
+        small = data["small"]
+        if getattr(self, "_use_exif_compensation", False):
+            small, _ = SB.normalize_by_exif_per_band(
+                self.mission, self.current().number, small
+            )
+        balance = SB.effective(self.balance(), small)
         before_curve = dataclasses.replace(balance.layer(self.layer), curve=SB.IDENTITY_CURVE)
         sub = data["preview"][::2, ::2]
         if self.layer == "all":
@@ -1273,11 +1289,12 @@ class SpectralBalanceDialog(QDialog):
         small = data["small"].copy()
         use_exif = getattr(self, '_use_exif_compensation', False)
         if use_exif:
-            try:
-                preview, _ = SB.normalize_by_exif_per_band(self.mission, pt.number, preview)
-                small, _ = SB.normalize_by_exif_per_band(self.mission, pt.number, small)
-            except Exception as e:
-                logging.warning(f"EXIF compensation failed for render_all: {e}")
+            preview, _ = SB.normalize_by_exif_per_band(
+                self.mission, pt.number, preview
+            )
+            small, _ = SB.normalize_by_exif_per_band(
+                self.mission, pt.number, small
+            )
 
         luts = lut8_set(SB.effective(self.balance(), small))
         self.view.set_images({"before": self._before_image(pt.number, data),
@@ -1296,11 +1313,12 @@ class SpectralBalanceDialog(QDialog):
         small = data["small"].copy()
         use_exif = getattr(self, '_use_exif_compensation', False)
         if use_exif:
-            try:
-                preview, _ = SB.normalize_by_exif_per_band(self.mission, pt.number, preview)
-                small, _ = SB.normalize_by_exif_per_band(self.mission, pt.number, small)
-            except Exception as e:
-                logging.warning(f"EXIF compensation failed for preview: {e}")
+            preview, _ = SB.normalize_by_exif_per_band(
+                self.mission, pt.number, preview
+            )
+            small, _ = SB.normalize_by_exif_per_band(
+                self.mission, pt.number, small
+            )
 
         luts = lut8_set(SB.effective(self.balance(), small))
         self.view.set_after(render(preview, luts, self.display))
@@ -1426,7 +1444,6 @@ class SpectralBalanceDialog(QDialog):
 
     def _on_help(self):
         try:
-            import IRD_Interactive_help as Help
             Help.show_help(HELP_LABEL, parent=self)
         except Exception as e:
             print(f"Help unavailable: {e}")

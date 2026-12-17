@@ -16,18 +16,22 @@ import time
 import json
 from json import JSONDecodeError
 from typing import List, Tuple, Optional, Sequence, Dict, Any, Union, Callable, Iterable
+import image_io
 
 import multiprocessing
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 
+# ----------------------------------------------------
+#     bib IRD_Interactive
+# ----------------------------------------------------  
+
 import IRD_Interactive_utils as Uti
 from IRD_Interactive_utils import safe_path
 from IRD_Interactive_color_style import Style
-
 from config import rawtherapee_environment, require_tool
-import image_io
+
 
 # ------------------------------------
 # Available ArUco dictionaries

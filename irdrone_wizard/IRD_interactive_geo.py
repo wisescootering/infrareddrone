@@ -519,10 +519,20 @@ def extract_geoTag(dic_geo: dict[str, Any],
 
 
     # Initialisation du géocodeur avec une session HTTPS vérifiée
-    geolocator = Nominatim(user_agent="IRdrone")
-    session = Session()
-    session.verify = True
-    geolocator.adapter.session = session
+    # geolocator = Nominatim(user_agent="IRdrone")
+    # session = Session()
+    # session.verify = True
+    # geolocator.adapter.session = session
+
+
+    # Initialisation du géocodeur avec une session HTTPS vérifiée
+    geolocator = Nominatim(
+        user_agent="IRDrone/1.7.0 (https://github.com/wisescootering/infrareddrone)"
+    )
+    geolocator.adapter.session.verify = True
+
+    print(f"[DEBUG] Nominatim geolocator headers:  {geolocator.headers}")
+    print(f"[DEBUG] Nominatim session headers:  geolocator.adapter.session.headers")
 
     # Boucle de tentatives
     for attempt in range(1, max_retries + 1):
@@ -569,13 +579,17 @@ def extract_geoTag(dic_geo: dict[str, Any],
                 print( Style.RED + f"❌ Unexpected error (attempt {attempt}): {e}" +  Style.RESET)
             time.sleep(attempt)
 
-        # ------  IF ALL RETRIES FAILED
-        if verbose:
-            print( Style.YELLOW + f"⚠️ Unable to obtain geolocation after {max_retries} attempts." +  Style.RESET)
-        for f in fields:
-            dic_geo[f] = dic_geo.get(f) or None
+    # ------  IF ALL RETRIES FAILED
+    if verbose:
+        print(Style.YELLOW + f"⚠️ Unable to obtain geolocation after {max_retries} attempts." + Style.RESET)
+
+    for f in fields:
+        dic_geo[f] = dic_geo.get(f) or None
+
 
     return dic_geo
+
+
 
 def dstUTM(lat1, lon1, lat2, lon2):
     """

@@ -24,7 +24,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+# -----------------------------------------------------------------------------------
+# IRDrone imports
+# -----------------------------------------------------------------------------------   
 import mission_type as MT
+import IRD_Interactive_utils as Uti
+import IRD_interactive_geo as Geo
 
 VIS_SUFFIXES = {".dng"}
 NIR_SUFFIXES = {".raw"}
@@ -222,7 +227,6 @@ def nir_preview_jpeg(nir: FolderSummary, index: int = 0) -> Optional[Path]:
 def read_takeoff(path: Path) -> dict:
     """mission_parameters_light of the classic form, from the EXIF of the take-off
     image (no network: the place is added by add_location)."""
-    import IRD_Interactive_utils as Uti
     path = Path(path)
     lat_e, lon_e, alt_e, date_time, maker, model, serial = Uti.extract_exif(str(path))
     if date_time in (None, "None"):
@@ -268,7 +272,6 @@ def add_location(light: dict, geo: Optional[dict]) -> dict:
 def locate(light: dict) -> dict:
     """Ask IGN / OpenTopoData (ground altitude) and OpenStreetMap (address).
     Network: seconds; never raises (falls back to an empty answer)."""
-    import IRD_interactive_geo as Geo
     try:
         geo = Geo.extract_alti_IGN([(light["GPS lat"], light["GPS lon"])], bypass=False)[0]
         geo = Geo.extract_geoTag(geo, bypass=False, verbose=False)
@@ -370,7 +373,6 @@ def create_mission(params: dict, icon_dir: Optional[Path] = None) -> Path:
             (base / sub).mkdir(parents=True, exist_ok=True)
     if icon_dir is not None:
         try:
-            import IRD_Interactive_utils as Uti
             for sub, icon in FOLDER_ICONS.items():
                 if (Path(icon_dir) / icon).is_file() and (base / sub).is_dir():
                     Uti.change_icon(base / sub if sub else base, Path(icon_dir) / icon)

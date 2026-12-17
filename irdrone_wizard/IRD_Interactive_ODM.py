@@ -1578,7 +1578,7 @@ def run_odm(
     use_gpu: bool = False,
     update_image: bool = False,
     radiometric: Optional[str] = None,
-) -> Dict[str, Any]:
+    ) -> Dict[str, Any]:
     """Prepare the selected dataset and run ODM through Docker.
 
     use_gpu: the GPU image with the NVIDIA GPU (the CPU image if Docker cannot use it);

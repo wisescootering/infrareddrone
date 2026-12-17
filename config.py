@@ -29,29 +29,27 @@ OVERLAP_X = 0.30    #
 OVERLAP_Y = 0.75    # Image Overlay for mapping   [0.50 ; 0.90]
 CNIRCVIS_0 = 0.046  # Distance between the lenses of two cameras (DJI Mavic Air 2 and SJCam M20) = 46 mm.
 
-# Checkerboard Radiometric Calibration Parameters
-# Reflectance values of the ArUco ID0 checkerboard squares (white and black)
-# Initial values based on laser-printed paper (white paper + black toner)
-# Will be updated with custom-painted calibration targets (titanium white PW6 + carbon black PBk7)
-ARUCO_WHITE_REFLECTANCE_VIS = 0.95  # Visible (R, G, B): white squares reflectance
-ARUCO_WHITE_REFLECTANCE_NIR = 0.92  # NIR (band 3): white squares reflectance
-ARUCO_GRAY_1_REFLECTANCE_VIS = 0.87  # Visible (R, G, B): gray 90% squares reflectance
-ARUCO_GRAY_1_REFLECTANCE_NIR = 0.87  # NIR (band 3): gray 90% squares reflectance
-ARUCO_GRAY_2_REFLECTANCE_VIS = 0.78  # Visible (R, G, B): gray 80% squares reflectance
-ARUCO_GRAY_2_REFLECTANCE_NIR = 0.78  # NIR (band 3): gray 80% squares reflectance
-ARUCO_GRAY_3_REFLECTANCE_VIS = 0.50  # Visible (R, G, B): gray 50% squares reflectance
-ARUCO_GRAY_3_REFLECTANCE_NIR = 0.50  # NIR (band 3): gray 50% squares reflectance
-ARUCO_GRAY_4_REFLECTANCE_VIS = 0.30  # Visible (R, G, B): gray 30% squares reflectance
-ARUCO_GRAY_4_REFLECTANCE_NIR = 0.30  # NIR (band 3): gray 30% squares reflectance
-ARUCO_BLACK_REFLECTANCE_VIS = 0.04  # Visible (R, G, B): black squares reflectance
-ARUCO_BLACK_REFLECTANCE_NIR = 0.06  # NIR (band 3): black squares reflectance
-# valeurs pour la calibration radiométrique SIMULEE
-SIMULATION_BIAS = 0.02  # Bias added to the simulated radiometric calibration
-SIMULATION_NOISE_STD = 0.01  # Standard deviation of the simulated radiometric noise
-SIMULATION_RANDOM_SEED = 42  # Random seed for reproducibility of the simulated radiometric calibration
 
+# Radiometric calibration mode  -----------------------------------------------------------------
+# Allowed values: "simulated" or "real"
+# Checkerboard Radiometric Calibration Parameters 
+# Reflectance values for each ArUco ID0 checkerboard level.
+# Values are ordered as [R, G, B, NIR].
+# To be updated after measurements of custom-painted targets.
+# ---------------------------------------------------------------
+RADIOMETRIC_CALIBRATION_MODE = "simulated"
+# ---------------------------------------------------------------
+ARUCO_REFLECTANCE = {
+    0: [1.00, 1.00, 1.00, 0.92],  # White
+    1: [0.90, 0.90, 0.98, 0.87],  # Gray 1
+    2: [0.85, 0.85, 0.95, 0.78],  # Gray 2
+    3: [0.65, 0.65, 0.75, 0.50],  # Gray 3
+    4: [0.50, 0.50, 0.60, 0.30],  # Gray 4
+    5: [0.30, 0.30, 0.40, 0.20],  # Black
+}
 # Target used for the radiometric lines (Phase 3.4), independent of the synchronisation target.
-ARUCO_RADIOMETRIC_MARKER_ID = 0               # ArUco ID of the calibration target (0 now; a different ID is planned)
+# To be updated after measurements of custom-painted targets.
+ARUCO_RADIOMETRIC_MARKER_ID = 0               # ArUco ID of the calibration target (0 now for simulated; a different ID is planned. ID = 3)
 ARUCO_RADIOMETRIC_DICTIONARY = "DICT_4X4_50"   # its OpenCV dictionary
 # AruCo & squares gray geomertry
 CHECKERBOARD_RADIOMETRIC_Lo = 210  # mm
@@ -60,7 +58,7 @@ CHECKERBOARD_RADIOMETRIC_Lc = 150  # mm
 CHECKERBOARD_RADIOMETRIC_Lb = 60  # mm
 
 # User Settings --------------------------------------------------------------------------------------
-NIR_FILTER_MAKER = 'OpticsConcept'  #
+NIR_FILTER_MAKER = 'OpticsConcept'  # filter customer maker
 NIR_FILTER_MODEL = 830              # cut wavelength ( in nanometers nm) of the NIR camera filter
 COPYRIGHT = "IRDrone 2026"
 ARTIST = "Artist"

@@ -9,7 +9,6 @@ import sys
 import json
 from pathlib import Path
 import numpy as np
-import matplotlib.pyplot as plt
 import re
 from typing import List, Optional, Sequence
 
@@ -77,6 +76,7 @@ from PyQt6.QtWidgets import (
 #     bib matplotlib
 # ----------------------------------------------------
 import matplotlib
+import matplotlib.pyplot as plt
 matplotlib.use("Agg")  # backend non interactif. Fondamental ici avec PyQt
 # Explicit Qt canvas for the interactive adjustment dialog (pyplot stays on Agg).
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -93,6 +93,7 @@ from IRD_Interactive_workers import ArucoWorker
 from IRD_Interactive_workers import TimeShiftWorker
 from IRD_Interactive_workers import ImagePairingWorker
 from IRD_Interactive_workers import Phase34Worker
+from aruco_calibration import identify_synchro_images
 import flight_timeline as FT
 import config
 import IRD_Interactive_look as Look
@@ -249,7 +250,7 @@ class DialogSynchroAruco(QDialog):
         main_layout.addWidget(Look.step_header(3, STEP_NAME, self.folderMissionPath))
 
         # Chained run: the three stages and what comes next, no button to click
-        self.stages = Look.StageTracker(["Target detection", "Clock alignment", "Image pairing",
+        self.stages = Look.StageTracker(["Target detection", "Clock alignment", "Image pairing", "Radiometric calibration",
                                          "Image processing"])
         main_layout.addWidget(self.stages.widget())
         auto_bar = QHBoxLayout()
@@ -554,7 +555,7 @@ class DialogSynchroAruco(QDialog):
             # Reset the progress bar before starting processing
             self.progress_bar.setValue(0)
             self.stages.set(0, Look.STAGE_RUNNING, "visible, then infrared")
-            for k in (1, 2):
+            for k in (1, 4):
                 self.stages.set(k, Look.STAGE_PENDING, "")
 
             # Start VIS processing; NIR follows automatically
@@ -1076,6 +1077,8 @@ class DialogSynchroAruco(QDialog):
         # Submit worker to thread pool
         QThreadPool.globalInstance().start(self.phase34_worker)
 
+        #self.stages.set(3, Look.STAGE_DONE, "")
+
     def _on_image_pairing_finished(self, pairing_result: dict) -> None:
         """        
         Handle successful completion of VIS/NIR image pairing.
@@ -1093,7 +1096,6 @@ class DialogSynchroAruco(QDialog):
             f"({len(pairing_result.get('shoot_points', []))} pairs)."
         )
         self.image_pairing_done = True
-        mark_step_done(self.folderMissionPath, 3)
         # The precise offset places the NIR survey window from the VIS one
         try:
             nir_info = FT.update_nir_survey_from_vis(Path(self.folderMissionPath), self.time_shift)
@@ -1106,11 +1108,16 @@ class DialogSynchroAruco(QDialog):
         self.progress_bar.setValue(0)
         self.progress_label.setText("Alignment for radiometric calibration started...")
         self.radiometric_warning.show()  # Show the radiometric calibration warning. Message provisoire.
+
+        self.stages.set(2, Look.STAGE_DONE, "")
+
         
         try:
+            self.stages.set(3, Look.STAGE_RUNNING, "")
             self._start_calibration_alignment()
         except Exception as e:
             self._log(f"Radiometric calibration alignment error: {e}")
+
 
 
         """
@@ -1139,7 +1146,7 @@ class DialogSynchroAruco(QDialog):
     
     def _get_radiometric_image_numbers(self):
         """Return VIS image numbers selected for radiometric calibration."""
-        from aruco_calibration import identify_synchro_images
+        
 
         synchro_pairs = identify_synchro_images(Path(self.folderMissionPath))
 
@@ -1236,7 +1243,8 @@ class DialogSynchroAruco(QDialog):
 
         self.timeshift_plot_label.setText("Radiometric detection completed.")
         self.progress_label.setText("Image pairing and radiometric detection completed.")
-        self.stages.set(2, Look.STAGE_DONE, f"completed")
+        self.stages.set(3, Look.STAGE_DONE, f"completed")
+        mark_step_done(self.folderMissionPath, 3)
 
         if self.auto_run:
             self._paired_ready()
@@ -1253,7 +1261,7 @@ class DialogSynchroAruco(QDialog):
         self._log(f"❌ Radiometric calibration failed: {error_msg}")
         self.timeshift_plot_label.setText("Radiometric detection failed.")
         self.progress_label.setText(f"Error: {error_msg.split(chr(10))[0]}")
-        self.stages.set(2, Look.STAGE_FAILED, "see the message")
+        self.stages.set(3, Look.STAGE_FAILED, "see the message")
 
     def _on_image_pairing_error(self, message: str) -> None:
         """
@@ -1300,44 +1308,154 @@ class DialogSynchroAruco(QDialog):
         self.auto_label.setText("Synchronising: detection, clock alignment, then you check the curves.")
         self.on_run_aruco()
 
+    
     def previous_result(self) -> Optional[dict]:
-        """What an earlier run of Step 3 left: offset, pairs, plots (None if not run)."""
+        """Retrieve the persisted results of previous Step 3 operations."""
         folder = Path(self.folderMissionPath)
-        try:
-            with open(folder / "AerialPhotography" / "shoot_points.json", encoding="utf-8") as f:
-                data = json.load(f)
-            time_shift = float(data["time_shift"])
-            pairs = len(data.get("shoot_points", []))
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        synchro = folder / "Synchro"
-        after, before = synchro / "check_time_alignment.png", synchro / "check_time_before_alignment.png"
-        return {"time_shift": time_shift, "pairs": pairs, "date": str(data.get("created_at", ""))[:10],
-                "after": after if after.is_file() else None, "before": before if before.is_file() else None}
 
+        # Check the VIS and NIR ArUco detection results.
+        synchro = folder / "Synchro" / "Thumbnails"
+
+        def has_detection_results(filename):
+            try:
+                with open(synchro / filename, encoding="utf-8") as f:
+                    data = json.load(f)
+                frames = data.get("frames", {})
+                return (
+                    isinstance(frames, dict)
+                    and any(
+                        isinstance(frame, dict) and frame.get("scanned") is True
+                        for frame in frames.values()
+                    )
+                )
+            except (OSError, ValueError, TypeError):
+                return False
+
+        detection_done = (
+            has_detection_results("detections_VIS.json")
+            and has_detection_results("detections_NIR.json")
+        )
+
+        # Read the persisted image-pairing result.
+        data = {}
+        time_shift = None
+        pairs = 0
+
+        try:
+            with open(
+                folder / "AerialPhotography" / "shoot_points.json",
+                encoding="utf-8"
+            ) as f:
+                data = json.load(f)
+
+            time_shift = float(data["time_shift"])
+            shoot_points = data.get("shoot_points", [])
+            pairs = len(shoot_points) if isinstance(shoot_points, list) else 0
+
+        except (OSError, ValueError, KeyError, TypeError):
+            data = {}
+            time_shift = None
+            pairs = 0
+
+        pairing_done = pairs > 0
+        alignment_done = time_shift is not None and pairing_done
+
+        # Check the radiometric calibration output files.
+        calibration_folder = (
+            folder
+            / "Radiometric_Calibration"
+            / "aruco_calibration_results"
+        )
+
+        calibration_done = (
+            (calibration_folder / "radiometric_line.png").is_file()
+            and (calibration_folder / "radiometric_line.json").is_file()
+        )
+
+        # Previous plots used to display the time alignment.
+        after = synchro / "check_time_alignment.png"
+        before = synchro / "check_time_before_alignment.png"
+
+        # Return None if no previous Step 3 result is available.
+        if not any((detection_done, pairing_done, calibration_done)):
+            return None
+
+        return {
+            "time_shift": time_shift,
+            "pairs": pairs,
+            "date": str(data.get("created_at", ""))[:10],
+            "after": after if after.is_file() else None,
+            "before": before if before.is_file() else None,
+            "detection_done": detection_done,
+            "alignment_done": alignment_done,
+            "pairing_done": pairing_done,
+            "calibration_done": calibration_done,
+        }
+
+
+    
     def _show_previous_result(self) -> None:
-        """Step 3 opened again: show what was found (aligned curves, offset, pairs)."""
+        """Restore the persisted state of the previous Step 3 operations."""
         prev = self.previous_result()
         if prev is None:
             return
+
         self._previous = prev
-        self.time_shift = self.computed_time_shift = prev["time_shift"]
-        self.stages.set(0, Look.STAGE_DONE, "done earlier")
-        self.stages.set(1, Look.STAGE_DONE, f"infrared {prev['time_shift']:+.2f} s")
-        self.stages.set(2, Look.STAGE_DONE, f"{prev['pairs']} pairs")
-        y, m, d = (prev["date"].split("-") + ["", "", ""])[:3]
-        when = f" on {d}/{m}/{y}" if d else ""
-        self.auto_label.setText(f"Synchronised{when}: infrared clock offset {prev['time_shift']:+.2f} s, "
-                                f"{prev['pairs']} pairs.")
-        self.btn_sync_run.setText("Synchronise again")
-        self.btn_sync_run.setStyleSheet(Look.SECONDARY_STYLE)   # Continue is the main action now
-        self.progress_label.setText("Step 3 already done: clock alignment checked on the curves below.")
-        self.progress_bar.setValue(100)
-        if prev["after"] is not None:
-            self._plot_after = prev["after"]
-            self.btn_before.setVisible(prev["before"] is not None)
-            QTimer.singleShot(0, self._show_plot_after)
-        self.btn_continue.show()
+
+        # 3.1 - Target detection
+        if prev["detection_done"]:
+            self.stages.set(0, Look.STAGE_DONE, "done earlier")
+        else:
+            self.stages.set(0, Look.STAGE_PENDING, "")
+
+        # 3.2 - Clock alignment
+        if prev["alignment_done"]:
+            self.time_shift = self.computed_time_shift = prev["time_shift"]
+            self.stages.set(
+                1, Look.STAGE_DONE,
+                f"infrared {prev['time_shift']:+.2f} s"
+            )
+        else:
+            self.stages.set(1, Look.STAGE_PENDING, "")
+
+        # 3.3 - Image pairing
+        if prev["pairing_done"]:
+            self.stages.set(2, Look.STAGE_DONE, f"{prev['pairs']} pairs")
+        else:
+            self.stages.set(2, Look.STAGE_PENDING, "")
+
+        # 3.4 - Radiometric calibration
+        if prev["calibration_done"]:
+            self.stages.set(3, Look.STAGE_DONE, "completed earlier")
+        else:
+            self.stages.set(3, Look.STAGE_PENDING, "")
+
+        # Restore the existing synchronization information and plots.
+        if prev["pairing_done"]:
+            y, m, d = (prev["date"].split("-") + ["", "", ""])[:3]
+            when = f" on {d}/{m}/{y}" if d else ""
+
+            self.auto_label.setText(
+                f"Synchronised{when}: infrared clock offset "
+                f"{prev['time_shift']:+.2f} s, {prev['pairs']} pairs."
+            )
+
+            self.btn_sync_run.setText("Synchronise again")
+            self.btn_sync_run.setStyleSheet(Look.SECONDARY_STYLE)
+
+            self.progress_label.setText(
+                "Step 3 already done: clock alignment checked on the curves below."
+            )
+
+            self.progress_bar.setValue(100)
+
+            if prev["after"] is not None:
+                self._plot_after = prev["after"]
+                self.btn_before.setVisible(prev["before"] is not None)
+                QTimer.singleShot(0, self._show_plot_after)
+
+            self.btn_continue.show()
+
 
     def _toggle_before(self, on: bool) -> None:
         prev = getattr(self, "_previous", None)
@@ -1377,12 +1495,12 @@ class DialogSynchroAruco(QDialog):
         self.btn_continue.setDefault(True)
         self.btn_continue.setFocus()
         self.btn_manual.hide()
-        self.stages.set(3, Look.STAGE_PENDING, "when you are ready")
-        self.auto_label.setText("Cameras synchronised and images paired. The alignment (Step 4) is long: "
+        self.stages.set(4, Look.STAGE_PENDING, "when you are ready")
+        self.auto_label.setText("Cameras synchronised, images paired and radiometrically calibrated. The alignment (Step 4) is long: "
                                 "open it when you are ready.")
 
     def _continue_now(self) -> None:
-        self.stages.set(3, Look.STAGE_RUNNING, "")
+        self.stages.set(4, Look.STAGE_RUNNING, "")
         self.continue_requested.emit()
         self.data_signal_to_main.emit(True)
         self.close()
@@ -1656,6 +1774,7 @@ class DialogSynchroAruco(QDialog):
             message: Text message to display in the log area.
         """
         self.log_text.append(message)
+
 
 class ArucoOrchestrator:
     """
