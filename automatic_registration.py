@@ -20,6 +20,7 @@ import json
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 from copy import deepcopy
+import config
 from config import CROP
 from alignment_workers import (  # noqa: F401 (re-exported)
     available_alignment_workers, clamp_workers, rawtherapee_threads_per_worker, threads_per_worker,
@@ -444,6 +445,12 @@ def precompute_review(out_dir, vis_number) -> None:
         logging.warning(f"Review cache not written for VIS_{vis_number}: {exc}")
 
 
+def display_encoded(linear_image):
+    """The image as the JPEG traces show it: the bands are linear (config.LINEAR_BANDS), the traces keep the
+    sRGB encoding they always had (the ArUco detection of Phase 3.4 and ODM read the VIS JPEG)."""
+    return pr.linear_to_srgb(linear_image) if config.LINEAR_BANDS else linear_image
+
+
 def write_neutral_histogram(multispectral_folder, vis_number) -> None:
     """Histogram of the four original bands IRD_XXXX_[1-4].tif just written,
     saved next to them as IRD_XXXX_Neutral.png (same graph as the Radiometric
@@ -630,8 +637,9 @@ def _process_raw_pairs_serial(
                 out_name = f"IRD_{vis_number}"
                 img.save_multispectral(Path(multispectral_folder)/out_name)
                 #--------------------------------------------------------------------------------------------------------------------
+            ref_display = display_encoded(ref_full) if {VIS, NDVI, VIR} & set(traces) else None
             if VIS in traces:
-                vis_img = pr.Image(ut.contrast_stretching_8bit(ref_full)[0])
+                vis_img = pr.Image(ut.contrast_stretching_8bit(ref_display)[0])
                 vis_img.path = vis_pth
                 vis_img.save(
                     osp.join(out_dir, f"VIS_{vis_number}.jpg"), gps=gps_vis, exif=exif_dict_minimal)
@@ -641,13 +649,15 @@ def _process_raw_pairs_serial(
                 "global": align_full_global,
             }
             for mode in alignment_modes:
-                ali = aligned_images[mode]
+                if not {NDVI, VIR, NIR} & set(traces):
+                    break
+                ali = display_encoded(aligned_images[mode])
                 if NDVI in traces:
-                    ndvi(ref_full, ali, out_path=osp.join(out_dir, f"NDVI_{vis_number}_{mode}.jpg"),
+                    ndvi(ref_display, ali, out_path=osp.join(out_dir, f"NDVI_{vis_number}_{mode}.jpg"),
                         gps=gps_vis, exif=exif_dict_minimal, image_in=vis_pth)
                 if VIR in traces:
                     vir(
-                        ref_full,
+                        ref_display,
                         ali,
                         out_path=osp.join(out_dir, f"VIR_{vis_number}_{mode}.jpg"),
                         gps=gps_vis,
@@ -899,7 +909,7 @@ def develop_visible(vis_pth, out_dir, multispectral_folder, crop=CROP, point=Non
     if cals is None:
         cals = ut.cameracalibration(camera="DJI_RAW")
     vis = pr.Image(vis_pth)
-    ref_full = warp(vis.lineardata, cals, np.eye(3))      # linear, as align_raw returns the reference
+    ref_full = warp(vis.lineardata, cals, np.eye(3))      # linear (config.LINEAR_BANDS), as align_raw returns the reference
     if crop:
         ref_full = ref_full[crop:-crop, crop:-crop, :]
     gps_vis = shoot_point_gps(vis_pth, point, option_alti)
@@ -908,7 +918,7 @@ def develop_visible(vis_pth, out_dir, multispectral_folder, crop=CROP, point=Non
         img = pr.Image(vis_pth)
         img._data = np.ascontiguousarray(ref_full[:, :, :3], dtype=np.float32)
         img.save_multispectral(Path(multispectral_folder) / f"IRD_{vis_number}", bands=list(VISIBLE_BANDS))
-        vis_img = pr.Image(ut.contrast_stretching_8bit(ref_full)[0])
+        vis_img = pr.Image(ut.contrast_stretching_8bit(display_encoded(ref_full))[0])
         vis_img.path = vis_pth
         vis_img.save(osp.join(out_dir, f"VIS_{vis_number}.jpg"), gps=gps_vis, exif=exif_dict_minimal)
     return vis_number
