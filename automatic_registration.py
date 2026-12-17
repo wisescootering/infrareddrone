@@ -6,6 +6,8 @@ import logging
 import os.path as osp
 import registration.rigid as rigid
 from irdrone.semi_auto_registration import manual_warp, ManualAlignment, Transparency, Absgrad
+import contextlib
+import io
 import os
 import sys
 import time
@@ -442,6 +444,24 @@ def precompute_review(out_dir, vis_number) -> None:
         logging.warning(f"Review cache not written for VIS_{vis_number}: {exc}")
 
 
+def write_neutral_histogram(multispectral_folder, vis_number) -> None:
+    """Histogram of the four original bands IRD_XXXX_[1-4].tif just written,
+    saved next to them as IRD_XXXX_Neutral.png (same graph as the Radiometric
+    and Balanced quadruplets of Step 6). Never fails the alignment."""
+    try:
+        wizard = str(Path(__file__).resolve().parent / "irdrone_wizard")
+        if wizard not in sys.path:
+            sys.path.append(wizard)
+        import IRD_Interactive_histogram_analysis as histogram_analysis
+        folder = Path(multispectral_folder)
+        bands = {band: str(folder / f"IRD_{vis_number}_{band}.tif") for band in (1, 2, 3, 4)}
+        # the module prints a diagnostic per band: kept out of the Step 4 log
+        with contextlib.redirect_stdout(io.StringIO()):
+            histogram_analysis.plot_quadruplet_histogram(bands, vis_number, "Neutral", str(folder))
+    except Exception as exc:
+        logging.warning(f"Neutral histogram not written for IRD_{vis_number}: {exc}")
+
+
 def shoot_point_gps(vis_pth, point=None, option_alti="takeoff"):
     """GPS of the visible image written in the output images, its altitude
     taken from the shoot point (``option_alti``: geo, ground, sealevel, takeoff).
@@ -642,6 +662,9 @@ def _process_raw_pairs_serial(
                         exif=exif_dict_minimal,
                         gps=gps_vis
                     )
+        if multispectral_folder is not None:
+            # after the metadata block: ExifTool no longer rewrites the bands
+            write_neutral_histogram(multispectral_folder, vis_number)
         if VIR in traces and VIS in traces:
             precompute_review(out_dir, vis_number)
         motion_model_list.append(motion_model)
