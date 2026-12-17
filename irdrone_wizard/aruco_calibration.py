@@ -697,8 +697,9 @@ def _fallback_identify_synchro_images(mission_path: Path) -> Dict[str, str]:
 #     same gray as the NIR band of Step 4) and undistorted. The marker is found in that undistorted image.
 #
 #   * MEASUREMENT (radiometry): the pixel values are read in the LINEAR data of the same DNG, built exactly
-#     as Step 4 builds its bands (irdrone.process.Image.lineardata: RawTherapee *_linear.pp3, black point and
-#     shading correction of the SJCam, clip), then undistorted with the same calibration and the same
+#     as Step 4 builds its bands (irdrone.process.Image.lineardata: RawTherapee's sRGB output inverted to linear
+#     light, SJCam black removed in linear, shading correction, clip; see config.LINEAR_BANDS), then
+#     undistorted with the same calibration and the same
 #     function as Step 4. The detection image and the linear image therefore have the same geometry
 #     (one pixel of one is the same pixel of the other) and one detection serves all the bands.
 #

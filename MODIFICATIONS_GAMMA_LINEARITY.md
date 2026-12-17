@@ -1,3 +1,9 @@
+> **Obsolète (décembre 2026).** Ce document décrit des modifications qui n'ont jamais été dans le code :
+> `load_dng()` n'a pas de paramètre `linear` et les profils `*_linear.pp3` ne sont pas utilisés. De plus,
+> RawTherapee 5.10 ne reconnaît ni `OutputProfile=Linear` ni `OutputProfile=AdobeRGB1998` : il développe
+> toujours en sRGB. La linéarité est désormais obtenue dans `irdrone/process.py` (`srgb_to_linear`,
+> `config.LINEAR_BANDS`) ; voir `docs/rapport_linearite_IRDrone.pdf`, annexe « Proposition de correctif ».
+
 # Modifications Phase 1-2-3 : Correction Gamma Encoding
 
 ## 📋 Résumé des modifications
